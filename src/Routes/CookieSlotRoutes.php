@@ -49,8 +49,17 @@ final class CookieSlotRoutes
         }
 
         if ($method === 'GET' && $path === '/admin/slots') {
-            Helpers::requireAdmin();
-            Http::json(['success' => true, 'slots' => Db::readSlots(), 'maxSlots' => Db::MAX_SLOT_NUMBER]);
+            $admin = Helpers::requireAdmin();
+            $scope = Helpers::getCurrentAdminScope($admin);
+            $allSlots = Db::readSlots();
+            if ($scope !== null) {
+                $allSlots = array_values(array_filter(
+                    $allSlots,
+                    static fn(array $s): bool => Helpers::isSlotInAdminScope((int)($s['slotNumber'] ?? 0), $scope)
+                ));
+            }
+            $effMax = ($scope !== null && $scope['maxSlots'] > 0) ? $scope['maxSlots'] : Db::MAX_SLOT_NUMBER;
+            Http::json(['success' => true, 'slots' => $allSlots, 'maxSlots' => $effMax]);
         }
         if ($method === 'POST' && $path === '/admin/slots/create') {
             Helpers::requireAdmin();
@@ -211,16 +220,39 @@ final class CookieSlotRoutes
 
     private static function createSlots(): void
     {
+        $scope = Helpers::getCurrentAdminScope();
         $body = Http::body();
         $rawMode = strtolower(trim((string)($body['mode'] ?? 'google_flow')));
         $mode = in_array($rawMode, ['nano', 'nano_banana', 'nanobanana'], true) ? 'nano_banana' : 'google_flow';
         $count = max(1, min(50, (int)($body['count'] ?? 1)));
         $customName = trim((string)($body['name'] ?? ''));
 
+        if ($scope !== null) {
+            $currentCount = count($scope['allottedSlots']);
+            $limit = (int)$scope['maxSlots'];
+            if ($limit <= 0 || ($currentCount + $count) > $limit) {
+                $rem = max(0, $limit - $currentCount);
+                Http::json(['success' => false, 'error' => "Your slot limit is {$limit} ({$currentCount} allotted, {$rem} remaining)."], 403);
+            }
+        }
+
         $res = Db::createExtraSlots($mode, $count, $customName);
         $createdCount = count($res['created']);
         if ($createdCount === 0) {
             Http::json(['success' => false, 'error' => 'Maximum slot capacity (' . Db::MAX_SLOT_NUMBER . ') reached.'], 400);
+        }
+        if ($scope !== null) {
+            foreach ($res['created'] as $cr) {
+                $crNum = (int)($cr['slotNumber'] ?? 0);
+                if ($crNum > 0) {
+                    Helpers::bindCreatedEntityToAdminScope('slot', $crNum, $scope);
+                }
+            }
+            $freshScope = Helpers::getCurrentAdminScope();
+            $res['slots'] = array_values(array_filter(
+                $res['slots'],
+                static fn(array $s): bool => Helpers::isSlotInAdminScope((int)($s['slotNumber'] ?? 0), $freshScope)
+            ));
         }
         $label = $mode === 'nano_banana' ? 'Nano Banana' : 'Google Flow';
         Http::json([
@@ -228,13 +260,17 @@ final class CookieSlotRoutes
             'createdCount' => $createdCount,
             'created' => $res['created'],
             'slots' => $res['slots'],
-            'maxSlots' => Db::MAX_SLOT_NUMBER,
+            'maxSlots' => ($scope !== null && $scope['maxSlots'] > 0) ? $scope['maxSlots'] : Db::MAX_SLOT_NUMBER,
             'message' => "Added {$createdCount} new {$label} slot" . ($createdCount === 1 ? '' : 's') . '!',
         ]);
     }
 
     private static function removeExtraSlot(int $slotNum): void
     {
+        $scope = Helpers::getCurrentAdminScope();
+        if ($scope !== null && !Helpers::isSlotInAdminScope($slotNum, $scope)) {
+            Http::json(['success' => false, 'error' => 'Access denied for this slot.'], 403);
+        }
         if ($slotNum < 16 || $slotNum > Db::MAX_SLOT_NUMBER) {
             Http::json(['success' => false, 'error' => 'Base slots 1–15 cannot be deleted (use Clear to empty cookies).'], 400);
         }
@@ -242,10 +278,14 @@ final class CookieSlotRoutes
         if (!$ok) {
             Http::json(['success' => false, 'error' => "Slot $slotNum not found."], 404);
         }
+        $retSlots = Db::readSlots();
+        if ($scope !== null) {
+            $retSlots = array_values(array_filter($retSlots, static fn(array $s): bool => Helpers::isSlotInAdminScope((int)($s['slotNumber'] ?? 0), $scope)));
+        }
         Http::json([
             'success' => true,
             'removedSlot' => $slotNum,
-            'slots' => Db::readSlots(),
+            'slots' => $retSlots,
             'message' => "Extra Slot $slotNum permanently removed.",
         ]);
     }
@@ -255,6 +295,10 @@ final class CookieSlotRoutes
         $slotNum = (int)$rawSlotNum;
         if ($slotNum < 1 || $slotNum > Db::MAX_SLOT_NUMBER) {
             Http::json(['success' => false, 'error' => "Invalid slot number $rawSlotNum. Allowed: 1 to " . Db::MAX_SLOT_NUMBER . '.'], 400);
+        }
+        $scope = Helpers::getCurrentAdminScope($admin);
+        if ($scope !== null && !Helpers::isSlotInAdminScope($slotNum, $scope)) {
+            Http::json(['success' => false, 'error' => 'Access denied for this slot.'], 403);
         }
 
         $body = Http::body();
@@ -302,6 +346,7 @@ final class CookieSlotRoutes
 
     private static function bulkSlots(): void
     {
+        $scope = Helpers::getCurrentAdminScope();
         $body = Http::body();
         $action = $body['action'] ?? '';
         $slotNumbers = $body['slotNumbers'] ?? null;
@@ -310,41 +355,57 @@ final class CookieSlotRoutes
         if ($action === 'enable_all') {
             $enabledCount = 0;
             foreach ($slots as $i => $s) {
+                if ($scope !== null && !Helpers::isSlotInAdminScope((int)($s['slotNumber'] ?? 0), $scope)) {
+                    continue;
+                }
                 if (!empty($s['cookies'])) {
                     $slots[$i]['status'] = 'ACTIVE';
                     $enabledCount++;
                 }
             }
             Db::writeSlots($slots);
+            $outSlots = $scope !== null ? array_values(array_filter($slots, static fn(array $s): bool => Helpers::isSlotInAdminScope((int)($s['slotNumber'] ?? 0), $scope))) : $slots;
             Http::json([
                 'success' => true,
                 'message' => "All $enabledCount loaded account slots are now ENABLED & ACTIVE simultaneously!",
-                'slots' => $slots,
+                'slots' => $outSlots,
             ]);
         }
         if ($action === 'disable_all') {
             foreach ($slots as $i => $s) {
+                if ($scope !== null && !Helpers::isSlotInAdminScope((int)($s['slotNumber'] ?? 0), $scope)) {
+                    continue;
+                }
                 if (($s['status'] ?? '') === 'ACTIVE') {
                     $slots[$i]['status'] = 'STANDBY';
                 }
             }
             Db::writeSlots($slots);
-            Http::json(['success' => true, 'message' => 'All account slots have been set to STANDBY.', 'slots' => $slots]);
+            $outSlots = $scope !== null ? array_values(array_filter($slots, static fn(array $s): bool => Helpers::isSlotInAdminScope((int)($s['slotNumber'] ?? 0), $scope))) : $slots;
+            Http::json(['success' => true, 'message' => 'All account slots have been set to STANDBY.', 'slots' => $outSlots]);
         }
         if (is_array($slotNumbers)) {
             foreach ($slots as $i => $s) {
+                if ($scope !== null && !Helpers::isSlotInAdminScope((int)($s['slotNumber'] ?? 0), $scope)) {
+                    continue;
+                }
                 if (in_array($s['slotNumber'], $slotNumbers, false) && !empty($s['cookies'])) {
                     $slots[$i]['status'] = 'ACTIVE';
                 }
             }
             Db::writeSlots($slots);
-            Http::json(['success' => true, 'message' => 'Selected account slots have been updated.', 'slots' => $slots]);
+            $outSlots = $scope !== null ? array_values(array_filter($slots, static fn(array $s): bool => Helpers::isSlotInAdminScope((int)($s['slotNumber'] ?? 0), $scope))) : $slots;
+            Http::json(['success' => true, 'message' => 'Selected account slots have been updated.', 'slots' => $outSlots]);
         }
         Http::json(['success' => false, 'error' => 'Invalid bulk action'], 400);
     }
 
     private static function toggleSlotStatus(int $slotNum): void
     {
+        $scope = Helpers::getCurrentAdminScope();
+        if ($scope !== null && !Helpers::isSlotInAdminScope($slotNum, $scope)) {
+            Http::json(['success' => false, 'error' => 'Access denied for this slot.'], 403);
+        }
         $body = Http::body();
         $slot = Db::readSlotByNumber($slotNum);
         if (!$slot) {
@@ -358,6 +419,9 @@ final class CookieSlotRoutes
         $slot['status'] = $newStatus;
         Db::upsertSingleSlot($slot, true);
         $slots = Db::readSlots();
+        if ($scope !== null) {
+            $slots = array_values(array_filter($slots, static fn(array $s): bool => Helpers::isSlotInAdminScope((int)($s['slotNumber'] ?? 0), $scope)));
+        }
         $activeCount = count(array_filter($slots, fn($s) => ($s['status'] ?? '') === 'ACTIVE'));
         Http::json([
             'success' => true,
@@ -369,6 +433,10 @@ final class CookieSlotRoutes
 
     private static function activateSlot(int $slotNum): void
     {
+        $scope = Helpers::getCurrentAdminScope();
+        if ($scope !== null && !Helpers::isSlotInAdminScope($slotNum, $scope)) {
+            Http::json(['success' => false, 'error' => 'Access denied for this slot.'], 403);
+        }
         $body = Http::body();
         $exclusive = !empty($body['exclusive']);
         $slot = Db::readSlotByNumber($slotNum);
@@ -381,7 +449,11 @@ final class CookieSlotRoutes
         if ($exclusive) {
             $slots = Db::readSlots();
             foreach ($slots as $i => $s) {
-                if ((int)($s['slotNumber'] ?? 0) === $slotNum) {
+                $sn = (int)($s['slotNumber'] ?? 0);
+                if ($scope !== null && !Helpers::isSlotInAdminScope($sn, $scope)) {
+                    continue;
+                }
+                if ($sn === $slotNum) {
                     $slots[$i]['status'] = 'ACTIVE';
                     $slot = $slots[$i];
                 } elseif (($s['status'] ?? '') === 'ACTIVE') {
@@ -394,6 +466,9 @@ final class CookieSlotRoutes
             Db::upsertSingleSlot($slot, true);
             $slots = Db::readSlots();
         }
+        if ($scope !== null) {
+            $slots = array_values(array_filter($slots, static fn(array $s): bool => Helpers::isSlotInAdminScope((int)($s['slotNumber'] ?? 0), $scope)));
+        }
         $activeCount = count(array_filter($slots, fn($s) => ($s['status'] ?? '') === 'ACTIVE'));
         Http::json([
             'success' => true,
@@ -405,6 +480,10 @@ final class CookieSlotRoutes
 
     private static function renameSlot(int $slotNum): void
     {
+        $scope = Helpers::getCurrentAdminScope();
+        if ($scope !== null && !Helpers::isSlotInAdminScope($slotNum, $scope)) {
+            Http::json(['success' => false, 'error' => 'Access denied for this slot.'], 403);
+        }
         $body = Http::body();
         $slot = Db::readSlotByNumber($slotNum);
         if (!$slot) {
@@ -416,11 +495,19 @@ final class CookieSlotRoutes
         }
         $slot['name'] = $name;
         Db::upsertSingleSlot($slot, true);
-        Http::json(['success' => true, 'message' => "Account $slotNum renamed to '$name'.", 'slot' => $slot, 'slots' => Db::readSlots()]);
+        $retSlots = Db::readSlots();
+        if ($scope !== null) {
+            $retSlots = array_values(array_filter($retSlots, static fn(array $s): bool => Helpers::isSlotInAdminScope((int)($s['slotNumber'] ?? 0), $scope)));
+        }
+        Http::json(['success' => true, 'message' => "Account $slotNum renamed to '$name'.", 'slot' => $slot, 'slots' => $retSlots]);
     }
 
     private static function clearSlot(int $slotNum): void
     {
+        $scope = Helpers::getCurrentAdminScope();
+        if ($scope !== null && !Helpers::isSlotInAdminScope($slotNum, $scope)) {
+            Http::json(['success' => false, 'error' => 'Access denied for this slot.'], 403);
+        }
         $slot = Db::readSlotByNumber($slotNum);
         if (!$slot) {
             Http::json(['success' => false, 'error' => "Slot $slotNum not found."], 404);
@@ -430,7 +517,11 @@ final class CookieSlotRoutes
         $slot['status'] = 'EMPTY';
         $slot['updatedAt'] = null;
         Db::upsertSingleSlot($slot, true);
-        Http::json(['success' => true, 'message' => "Account $slotNum cookies cleared.", 'slot' => $slot, 'slots' => Db::readSlots()]);
+        $retSlots = Db::readSlots();
+        if ($scope !== null) {
+            $retSlots = array_values(array_filter($retSlots, static fn(array $s): bool => Helpers::isSlotInAdminScope((int)($s['slotNumber'] ?? 0), $scope)));
+        }
+        Http::json(['success' => true, 'message' => "Account $slotNum cookies cleared.", 'slot' => $slot, 'slots' => $retSlots]);
     }
 
     private static function pickRoundRobinNanoSlot(array $slotsList): array
@@ -532,9 +623,30 @@ final class CookieSlotRoutes
         $files = [];
         $maxVer = 0;
         $inlinedSlotNum = 0;
+        $allSlotsByNum = [];
         foreach ($scopedSlots as $s) {
             $num = (int)$s['slotNumber'];
-            $vts = (int)($s['versionTs'] ?? 0);
+            $mergedSrcNum = Helpers::resolveMergedSourceSlot($num, $settings);
+            $effectiveSrc = $s;
+            if ($mergedSrcNum > 0) {
+                if (!isset($allSlotsByNum[$mergedSrcNum])) {
+                    $allSlotsByNum[$mergedSrcNum] = $includeCookies
+                        ? Db::readSlotByNumber($mergedSrcNum)
+                        : null;
+                    if ($allSlotsByNum[$mergedSrcNum] === null) {
+                        foreach (Db::readSlotsMeta() as $sm) {
+                            if ((int)($sm['slotNumber'] ?? 0) === $mergedSrcNum) {
+                                $allSlotsByNum[$mergedSrcNum] = $sm;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (is_array($allSlotsByNum[$mergedSrcNum]) && (int)($allSlotsByNum[$mergedSrcNum]['cookieCount'] ?? 0) > 0) {
+                    $effectiveSrc = $allSlotsByNum[$mergedSrcNum];
+                }
+            }
+            $vts = (int)($effectiveSrc['versionTs'] ?? $s['versionTs'] ?? 0);
             if ($vts > $maxVer) {
                 $maxVer = $vts;
             }
@@ -542,8 +654,8 @@ final class CookieSlotRoutes
             $typeTag = Helpers::getSlotTypeTag($num, (string)($s['serverType'] ?? ''));
             $fallbackName = "Server $num ($typeTag)";
             $displayName = (!empty($s['name']) && !str_starts_with((string)$s['name'], 'Account ')) ? $s['name'] : $fallbackName;
-            $count = (int)($s['cookieCount'] ?? count($s['cookies'] ?? []));
-            $isActive = ($s['status'] ?? '') === 'ACTIVE';
+            $count = (int)($effectiveSrc['cookieCount'] ?? count($effectiveSrc['cookies'] ?? []));
+            $isActive = ($effectiveSrc['status'] ?? '') === 'ACTIVE';
             $item = [
                 'id' => "slot_$num",
                 'slotNumber' => $num,
@@ -552,19 +664,19 @@ final class CookieSlotRoutes
                 'serverType' => $typeTag,
                 'mode' => $slotMode,
                 'cookieCount' => $count,
-                'status' => $s['status'] ?? 'EMPTY',
+                'status' => $effectiveSrc['status'] ?? 'EMPTY',
                 'isActive' => $isActive,
                 'hasCookies' => $count > 0,
-                'accountHash' => !empty($s['accountHash'])
-                    ? (string)$s['accountHash']
-                    : (($count > 0 && !empty($s['cookies'])) ? self::computeSlotAccountHash($s['cookies']) : ''),
-                'updatedAt' => $s['updatedAt'] ?? null,
+                'accountHash' => !empty($effectiveSrc['accountHash'])
+                    ? (string)$effectiveSrc['accountHash']
+                    : (($count > 0 && !empty($effectiveSrc['cookies'])) ? self::computeSlotAccountHash($effectiveSrc['cookies']) : ''),
+                'updatedAt' => $effectiveSrc['updatedAt'] ?? ($s['updatedAt'] ?? null),
                 'versionTs' => $vts,
             ];
-            $canInlineThisSlot = $includeCookies && empty($accessPolicy['enforceNewExtProto']) && $isActive && $count > 0 && !empty($s['cookies'])
+            $canInlineThisSlot = $includeCookies && empty($accessPolicy['enforceNewExtProto']) && $isActive && $count > 0 && !empty($effectiveSrc['cookies'])
                 && (!$singleSlotInlineOnly || $allowedInlineSlotNum === $num);
             if ($canInlineThisSlot) {
-                $item['cookies'] = $s['cookies'];
+                $item['cookies'] = $effectiveSrc['cookies'];
                 if ($inlinedSlotNum === 0) {
                     $inlinedSlotNum = $num;
                 }
@@ -1040,6 +1152,17 @@ final class CookieSlotRoutes
         ], $activeSlots);
 
         $activeCookies = $activeSlot['cookies'] ?? [];
+        $activeVersionTs = (int)($activeSlot['versionTs'] ?? 0);
+        $activeCookieCount = (int)($activeSlot['cookieCount'] ?? count($activeCookies));
+        $mergedActiveSrcNum = Helpers::resolveMergedSourceSlot((int)$activeSlot['slotNumber']);
+        if ($mergedActiveSrcNum > 0) {
+            $mergedActiveRow = Db::readSlotByNumber($mergedActiveSrcNum);
+            if (is_array($mergedActiveRow) && !empty($mergedActiveRow['cookies'])) {
+                $activeCookies = $mergedActiveRow['cookies'];
+                $activeVersionTs = (int)($mergedActiveRow['versionTs'] ?? $activeVersionTs);
+                $activeCookieCount = count($activeCookies);
+            }
+        }
         Http::json(self::applyOptInCookieEncryption([
             'success' => true,
             'mode' => $isNanoMode ? 'nano_banana' : 'google_flow',
@@ -1048,9 +1171,9 @@ final class CookieSlotRoutes
             'assignedOrder' => $assignedIndex + 1,
             'assignedServer' => $assignedMeta,
             'name' => $activeSlot['name'],
-            'cookieCount' => $activeSlot['cookieCount'],
+            'cookieCount' => $activeCookieCount,
             'updatedAt' => $activeSlot['updatedAt'] ?? null,
-            'versionTs' => (int)($activeSlot['versionTs'] ?? 0),
+            'versionTs' => $activeVersionTs,
             'cookies' => $activeCookies,
             'data' => $activeCookies,
             'activeCount' => count($activeSlots),
@@ -1058,7 +1181,7 @@ final class CookieSlotRoutes
             'file' => [
                 'id' => 'slot_' . $activeSlot['slotNumber'],
                 'filename' => 'account_' . $activeSlot['slotNumber'] . '.json',
-                'cookieCount' => $activeSlot['cookieCount'],
+                'cookieCount' => $activeCookieCount,
                 'name' => $activeSlot['name'],
             ],
         ], $activeCookies));
@@ -1155,7 +1278,15 @@ final class CookieSlotRoutes
                     $resolvedSlot = $rr['slot'];
                 }
             }
-            $vts = (int)($resolvedSlot['versionTs'] ?? 0);
+            $cookieSourceSlot = $resolvedSlot;
+            $mergedSrcNum = Helpers::resolveMergedSourceSlot((int)$resolvedSlot['slotNumber'], $settings ?? null);
+            if ($mergedSrcNum > 0) {
+                $mergedRow = Db::readSlotByNumber($mergedSrcNum);
+                if (is_array($mergedRow) && !empty($mergedRow['cookies'])) {
+                    $cookieSourceSlot = $mergedRow;
+                }
+            }
+            $vts = (int)($cookieSourceSlot['versionTs'] ?? $resolvedSlot['versionTs'] ?? 0);
             if ($vts > 0) {
                 $etag = 'W/"slot-' . $resolvedSlot['slotNumber'] . '-' . $vts . '"';
                 header('ETag: ' . $etag);
@@ -1172,8 +1303,8 @@ final class CookieSlotRoutes
                 }
             }
             self::enforceCookieScrapeGuard($access['user'] ?? null, (int)($resolvedSlot['slotNumber'] ?? 0), '/cookies/' . $id, $vts);
-            $cnt = (int)($resolvedSlot['cookieCount'] ?? count($resolvedSlot['cookies'] ?? []));
-            $slotCookies = $resolvedSlot['cookies'] ?? [];
+            $cnt = (int)($cookieSourceSlot['cookieCount'] ?? count($cookieSourceSlot['cookies'] ?? []));
+            $slotCookies = $cookieSourceSlot['cookies'] ?? [];
             $resolvedMode = Db::getSlotMode($resolvedSlot);
             Http::json(self::applyOptInCookieEncryption([
                 'success' => true,

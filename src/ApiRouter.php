@@ -10,6 +10,7 @@ use App\Routes\AdminRoutes;
 use App\Routes\AuthRoutes;
 use App\Routes\CookieSlotRoutes;
 use App\Routes\ResellerRoutes;
+use App\Routes\SuperAdminRoutes;
 
 final class ApiRouter
 {
@@ -19,6 +20,10 @@ final class ApiRouter
         $isExtOrigin = str_starts_with($origin, 'chrome-extension://');
         $isExtPath = $apiPath === '/user/login' || $apiPath === '/user/me';
         $isLogoutPath = $apiPath === '/auth/logout' || $apiPath === '/user/logout';
+        $isSuperAdminPath = ($apiPath === Helpers::SUPER_ADMIN_ROUTE || str_starts_with($apiPath, Helpers::SUPER_ADMIN_ROUTE . '/'));
+        if ($isSuperAdminPath) {
+            return SuperAdminRoutes::dispatch($method, $apiPath);
+        }
         $isAdminPath = str_starts_with($apiPath, '/admin/') || $apiPath === '/admin';
 
         $isCookieOrSlotPath = str_starts_with($apiPath, '/cookies') || $apiPath === '/slots';

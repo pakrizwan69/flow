@@ -1572,6 +1572,139 @@ final class Db
         return null;
     }
 
+    public static function readAdmins(): array
+    {
+        $out = [];
+        $seenDefault = false;
+        $defEmail = strtolower(Helpers::ADMIN_EMAIL);
+        if (Database::isEnabled()) {
+            try {
+                $rows = Database::pdo()->query('SELECT id, name, email, role, created_at, updated_at FROM admins ORDER BY id ASC')->fetchAll();
+                foreach ($rows as $row) {
+                    $em = strtolower(trim((string)($row['email'] ?? '')));
+                    if ($em === '' || $em === strtolower(Helpers::SUPER_ADMIN_EMAIL)) {
+                        continue;
+                    }
+                    if ($em === $defEmail) {
+                        $seenDefault = true;
+                    }
+                    $out[] = [
+                        'id' => (int)($row['id'] ?? 0),
+                        'name' => (string)($row['name'] ?? 'Admin'),
+                        'email' => $em,
+                        'role' => (string)($row['role'] ?? 'admin'),
+                        'createdAt' => $row['created_at'] ?? null,
+                        'updatedAt' => $row['updated_at'] ?? null,
+                    ];
+                }
+            } catch (\Throwable $_e) {
+            }
+        }
+        if (!$seenDefault) {
+            array_unshift($out, [
+                'id' => 0,
+                'name' => 'Main Admin',
+                'email' => $defEmail,
+                'role' => 'admin',
+                'createdAt' => null,
+                'updatedAt' => null,
+                'isDefaultSeed' => true,
+            ]);
+        }
+        return $out;
+    }
+
+    public static function upsertAdmin(array $data): array
+    {
+        if (!Database::isEnabled()) {
+            throw new \RuntimeException('MySQL database is required to manage admin accounts');
+        }
+        $pdo = Database::pdo();
+        $id = (int)($data['id'] ?? 0);
+        $name = trim((string)($data['name'] ?? 'Admin'));
+        if ($name === '') {
+            $name = 'Admin';
+        }
+        $email = self::sanitizeEmail((string)($data['email'] ?? ''));
+        if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            throw new \InvalidArgumentException('Valid admin email is required');
+        }
+        if ($email === strtolower(Helpers::SUPER_ADMIN_EMAIL)) {
+            throw new \InvalidArgumentException('Reserved email cannot be used');
+        }
+        $password = trim((string)($data['password'] ?? ''));
+        $now = self::isoNow();
+
+        if ($id > 0) {
+            $existing = $pdo->prepare('SELECT * FROM admins WHERE id = ? LIMIT 1');
+            $existing->execute([$id]);
+            $row = $existing->fetch();
+            if (!is_array($row)) {
+                throw new \RuntimeException('Admin account not found');
+            }
+            if ($password !== '') {
+                $stmt = $pdo->prepare('UPDATE admins SET name = ?, email = ?, password_hash = ?, updated_at = ? WHERE id = ?');
+                $stmt->execute([$name, $email, self::hashPassword($password), $now, $id]);
+            } else {
+                $stmt = $pdo->prepare('UPDATE admins SET name = ?, email = ?, updated_at = ? WHERE id = ?');
+                $stmt->execute([$name, $email, $now, $id]);
+            }
+            return [
+                'id' => $id,
+                'name' => $name,
+                'email' => $email,
+                'role' => (string)($row['role'] ?? 'admin'),
+                'createdAt' => $row['created_at'] ?? $now,
+                'updatedAt' => $now,
+            ];
+        }
+
+        $dup = self::findAdminByEmail($email);
+        if ($dup) {
+            $dupId = (int)$dup['id'];
+            if ($password !== '') {
+                $stmt = $pdo->prepare('UPDATE admins SET name = ?, password_hash = ?, updated_at = ? WHERE id = ?');
+                $stmt->execute([$name, self::hashPassword($password), $now, $dupId]);
+            } else {
+                $stmt = $pdo->prepare('UPDATE admins SET name = ?, updated_at = ? WHERE id = ?');
+                $stmt->execute([$name, $now, $dupId]);
+            }
+            return [
+                'id' => $dupId,
+                'name' => $name,
+                'email' => $email,
+                'role' => (string)($dup['role'] ?? 'admin'),
+                'createdAt' => $dup['created_at'] ?? $now,
+                'updatedAt' => $now,
+            ];
+        }
+
+        if ($password === '') {
+            throw new \InvalidArgumentException('Password is required when creating a new admin');
+        }
+        $stmt = $pdo->prepare('INSERT INTO admins (name, email, password_hash, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)');
+        $stmt->execute([$name, $email, self::hashPassword($password), 'admin', $now, $now]);
+        $newId = (int)$pdo->lastInsertId();
+        return [
+            'id' => $newId,
+            'name' => $name,
+            'email' => $email,
+            'role' => 'admin',
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ];
+    }
+
+    public static function deleteAdmin(int $id): bool
+    {
+        if (!Database::isEnabled() || $id <= 0) {
+            return false;
+        }
+        $stmt = Database::pdo()->prepare('DELETE FROM admins WHERE id = ?');
+        $stmt->execute([$id]);
+        return $stmt->rowCount() > 0;
+    }
+
     public static function readSettings(): array
     {
         if (self::$settingsCache !== null) {

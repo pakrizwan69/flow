@@ -671,6 +671,9 @@ if ($method === 'GET' && in_array($reqPath, ['/api/slots/version', '/api/cookies
             $resellerExtBypassSnap = is_array($st['platformSlotRouting']['resellerExtBypass'] ?? null)
                 ? $st['platformSlotRouting']['resellerExtBypass']
                 : [];
+            $slotMergesSnap = is_array($st['superAdminConfig']['slotMerges'] ?? null)
+                ? $st['superAdminConfig']['slotMerges']
+                : [];
             $sh = is_array($st['serverShuffle'] ?? null) ? $st['serverShuffle'] : [];
             $rawShuffle = [
                 'enabled' => !empty($sh['enabled']),
@@ -696,6 +699,7 @@ if ($method === 'GET' && in_array($reqPath, ['/api/slots/version', '/api/cookies
             'minExtVersion' => $minExtVersion,
             'enforceNewExtProto' => !empty($enforceNewExtProto),
             'resellerExtBypass' => is_array($resellerExtBypassSnap ?? null) ? $resellerExtBypassSnap : [],
+            'slotMerges' => is_array($slotMergesSnap ?? null) ? $slotMergesSnap : [],
         ];
         if ($rawShuffle !== null) {
             if (!is_dir($dataDir)) {
@@ -711,8 +715,18 @@ if ($method === 'GET' && in_array($reqPath, ['/api/slots/version', '/api/cookies
         }
     }
 
-    $ver = ($slotNum > 0 && isset($cachedSnap['versions'][(string)$slotNum]))
-        ? (string)$cachedSnap['versions'][(string)$slotNum]
+    $effectiveVerSlot = $slotNum;
+    if ($slotNum > 0 && is_array($cachedSnap['slotMerges'] ?? null)) {
+        $mEnt = $cachedSnap['slotMerges'][(string)$slotNum] ?? ($cachedSnap['slotMerges'][$slotNum] ?? null);
+        if (is_array($mEnt)) {
+            $mSrc = (int)($mEnt['sourceSlot'] ?? 0);
+            if ($mSrc >= 1 && $mSrc <= 250 && $mSrc !== $slotNum) {
+                $effectiveVerSlot = $mSrc;
+            }
+        }
+    }
+    $ver = ($effectiveVerSlot > 0 && isset($cachedSnap['versions'][(string)$effectiveVerSlot]))
+        ? (string)$cachedSnap['versions'][(string)$effectiveVerSlot]
         : (string)($cachedSnap['versions']['max'] ?? '0');
 
     $policyMeta = $cachedSnap['accessPolicy'] ?? null;
@@ -1220,8 +1234,18 @@ if (
     }
 }
 
-// Serve modern responsive PakFlow Reseller Portal for /reseller* (with bulk user generator & prepaid top-up wallet)
+// Serve hidden Super Admin Console on exact secret route (not linked anywhere)
 if ($method === 'GET' || $method === 'HEAD') {
+    if ($normalizedRoute === '/pf-ctrl-x9k7m2q8') {
+        $superView = __DIR__ . '/views/superadmin.php';
+        if (is_file($superView) && is_readable($superView)) {
+            header('Content-Type: text/html; charset=utf-8');
+            header('Cache-Control: no-cache, no-store, must-revalidate');
+            header('X-Robots-Tag: noindex, nofollow');
+            require $superView;
+            exit;
+        }
+    }
     if ($normalizedRoute === '/reseller' || str_starts_with($normalizedRoute, '/reseller/')) {
         $resellerView = __DIR__ . '/views/reseller.php';
         if (is_file($resellerView) && is_readable($resellerView)) {

@@ -16,7 +16,22 @@ final class AdminRoutes
     {
         if ($method === 'GET' && $path === '/admin/verify') {
             $admin = Helpers::requireAdmin();
-            Http::json(['success' => true, 'authenticated' => true, 'ok' => true, 'admin' => $admin]);
+            $scope = Helpers::getCurrentAdminScope($admin);
+            Http::json([
+                'success' => true,
+                'authenticated' => true,
+                'ok' => true,
+                'admin' => $admin,
+                'adminScope' => $scope ? [
+                    'isScoped' => true,
+                    'maxSlots' => (int)$scope['maxSlots'],
+                    'allottedSlotCount' => count($scope['allottedSlots']),
+                    'allowSettings' => (bool)$scope['allowSettings'],
+                    'allowExtensionBuilds' => (bool)$scope['allowExtensionBuilds'],
+                ] : [
+                    'isScoped' => false,
+                ],
+            ]);
         }
         if ($method === 'GET' && $path === '/admin/stats') {
             Helpers::requireAdmin();
@@ -244,7 +259,7 @@ final class AdminRoutes
         }
         if ($method === 'GET' && $path === '/admin/settings') {
             Helpers::requireAdmin();
-            $s = Db::readSettings();
+            $s = Helpers::stripSecretSettings(Db::readSettings());
             $eff = self::resolveEffectiveAppConfigs($s);
             $s['desktopApp'] = $eff['desktopApp'];
             $s['mobileApp'] = $eff['mobileApp'];
@@ -742,6 +757,14 @@ final class AdminRoutes
 
         if (\App\Database::isEnabled()) {
             $pdo = \App\Database::pdo();
+            $scope = Helpers::getCurrentAdminScope();
+            $scopeWhereSql = '';
+            $scopeParams = [];
+            if ($scope !== null) {
+                $sc = Helpers::buildAdminUsersScopeSql($scope);
+                $scopeWhereSql = ' WHERE ' . $sc['sql'];
+                $scopeParams = $sc['params'];
+            }
             $stAgg = $pdo->prepare(
                 "SELECT
                     COUNT(*) AS total_users,
@@ -750,11 +773,13 @@ final class AdminRoutes
                     SUM(CASE WHEN LOWER(status) <> 'suspended' AND COALESCE(is_locked, 0) = 0 AND (plan_expires_at IS NULL OR plan_expires_at <= ?) THEN 1 ELSE 0 END) AS expired_users,
                     SUM(CASE WHEN LOWER(COALESCE(plan, '')) = 'demo' AND LOWER(status) <> 'suspended' AND COALESCE(is_locked, 0) = 0 AND plan_expires_at IS NOT NULL AND plan_expires_at > ? THEN 1 ELSE 0 END) AS active_demo_users,
                     SUM(CASE WHEN LOWER(COALESCE(plan, '')) = 'demo' THEN 1 ELSE 0 END) AS total_demo_users
-                 FROM users"
+                 FROM users" . $scopeWhereSql
             );
-            $stAgg->execute([$nowIso, $nowIso, $nowIso]);
+            $stAgg->execute(array_merge([$nowIso, $nowIso, $nowIso], $scopeParams));
             $agg = $stAgg->fetch() ?: [];
-            $planRows = $pdo->query('SELECT LOWER(COALESCE(plan, "free")) AS p, COUNT(*) AS c FROM users GROUP BY LOWER(COALESCE(plan, "free"))')->fetchAll();
+            $stPlans = $pdo->prepare('SELECT LOWER(COALESCE(plan, "free")) AS p, COUNT(*) AS c FROM users' . $scopeWhereSql . ' GROUP BY LOWER(COALESCE(plan, "free"))');
+            $stPlans->execute($scopeParams);
+            $planRows = $stPlans->fetchAll();
             foreach ($planRows as $pr) {
                 $p = (string)($pr['p'] ?? 'free');
                 $planBreakdown[$p] = (int)($pr['c'] ?? 0);
@@ -825,6 +850,14 @@ final class AdminRoutes
 
         if (\App\Database::isEnabled()) {
             $pdo = \App\Database::pdo();
+            $scope = Helpers::getCurrentAdminScope();
+            $scopeWhereSql = '';
+            $scopeParams = [];
+            if ($scope !== null) {
+                $sc = Helpers::buildAdminUsersScopeSql($scope);
+                $scopeWhereSql = ' WHERE ' . $sc['sql'];
+                $scopeParams = $sc['params'];
+            }
             $stStats = $pdo->prepare(
                 "SELECT
                     COUNT(*) AS total_users,
@@ -837,9 +870,9 @@ final class AdminRoutes
                     SUM(CASE WHEN LOWER(COALESCE(plan, '')) = 'demo' AND reseller_id IS NOT NULL THEN 1 ELSE 0 END) AS total_demo_reseller,
                     SUM(CASE WHEN LOWER(COALESCE(plan, '')) = 'demo' THEN 1 ELSE 0 END) AS total_demo_users,
                     SUM(CASE WHEN extra_json LIKE '%\"maxDevices\"%' AND CAST(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(extra_json, '$.maxDevices')), '1') AS UNSIGNED) > 1 THEN 1 ELSE 0 END) AS multi_device_users
-                 FROM users"
+                 FROM users" . $scopeWhereSql
             );
-            $stStats->execute([$nowIso, $nowIso, $nowIso, $nowIso]);
+            $stStats->execute(array_merge([$nowIso, $nowIso, $nowIso, $nowIso], $scopeParams));
             $sRow = $stStats->fetch() ?: [];
             $activeDemoAll = (int)($sRow['active_demo_users'] ?? 0);
             $activeDemoRes = (int)($sRow['active_demo_reseller'] ?? 0);
@@ -859,6 +892,13 @@ final class AdminRoutes
 
             $where = [];
             $params = [];
+            if ($scope !== null) {
+                $sc = Helpers::buildAdminUsersScopeSql($scope);
+                $where[] = $sc['sql'];
+                foreach ($sc['params'] as $sp) {
+                    $params[] = $sp;
+                }
+            }
             if ($q !== null && trim((string)$q) !== '') {
                 $like = '%' . strtolower(trim((string)$q)) . '%';
                 $where[] = '(LOWER(name) LIKE ? OR LOWER(email) LIKE ? OR LOWER(username) LIKE ?)';
@@ -1280,6 +1320,7 @@ final class AdminRoutes
             'onboardingAccepted' => true,
             'emailVerified' => true,
             'addedBy' => $addedBy,
+            'ownerAdminEmail' => ($createScope = Helpers::getCurrentAdminScope()) ? $createScope['email'] : null,
             'createdAt' => $nowIso,
             'updatedAt' => $nowIso,
         ];
@@ -1287,6 +1328,9 @@ final class AdminRoutes
         Db::unmarkUserDeleted($cleanEmail);
         $users[] = $newUser;
         Db::writeUsers($users, ['immediate' => true]);
+        if ($createScope !== null) {
+            Helpers::bindCreatedEntityToAdminScope('user', (int)$newUser['id'], $createScope);
+        }
         $safe = $newUser;
         unset($safe['passwordHash']);
         Http::json(['success' => true, 'message' => 'User created successfully', 'user' => $safe], 201);
@@ -1315,6 +1359,10 @@ final class AdminRoutes
                 Http::json(['error' => 'NotFound', 'message' => 'User not found'], 404);
             }
             $user = $users[$index];
+        }
+        $updScope = Helpers::getCurrentAdminScope();
+        if ($updScope !== null && !Helpers::isUserInAdminScope($user, $updScope)) {
+            Http::json(['error' => 'Forbidden', 'message' => 'Access denied for this user'], 403);
         }
         if (array_key_exists('name', $body)) $user['name'] = Db::sanitizeCredential($body['name']);
         if (array_key_exists('addedBy', $body)) {
@@ -1501,6 +1549,10 @@ final class AdminRoutes
             $target = Db::findUserByIdMysql($userId);
             if (!$target) {
                 Http::json(['error' => 'NotFound', 'message' => 'User not found'], 404);
+            }
+            $delScope = Helpers::getCurrentAdminScope();
+            if ($delScope !== null && !Helpers::isUserInAdminScope($target, $delScope)) {
+                Http::json(['error' => 'Forbidden', 'message' => 'Access denied for this user'], 403);
             }
             Db::markUserDeleted($userId, (string)($target['email'] ?? ''));
             Helpers::purgeActiveClientSessionsForUser($userId, (string)($target['email'] ?? ''));
@@ -3472,8 +3524,19 @@ final class AdminRoutes
         $daysWindow = max(7, min(30, (int)(Http::query('days') ?? 14)));
         $ipWindowMin = max(5, min(1440, (int)(Http::query('windowMinutes') ?? 60)));
 
+        $repScope = Helpers::getCurrentAdminScope();
         $users = Db::readUsers();
         $resellers = Db::readResellers();
+        if ($repScope !== null) {
+            $users = array_values(array_filter(
+                $users,
+                static fn(array $u): bool => Helpers::isUserInAdminScope($u, $repScope)
+            ));
+            $resellers = array_values(array_filter(
+                $resellers,
+                static fn(array $r): bool => Helpers::isResellerInAdminScope($r, $repScope)
+            ));
+        }
         $settings = Db::readSettings();
         $accessPolicy = array_merge(
             Db::defaultSettings()['accessPolicy'],

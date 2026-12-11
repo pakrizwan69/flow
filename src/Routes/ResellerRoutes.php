@@ -106,22 +106,26 @@ final class ResellerRoutes
             return true;
         }
         if ($method === 'POST' && preg_match('#^/admin/resellers/(\d+)/users/bulk-action$#', $path, $m)) {
-            Helpers::requireAdmin();
+            $adm = Helpers::requireAdmin();
+            self::assertResellerInAdminScope((int)$m[1], $adm);
             self::adminResellerUsersBulkAction((int)$m[1]);
             return true;
         }
         if ($method === 'GET' && preg_match('#^/admin/resellers/(\d+)/users$#', $path, $m)) {
-            Helpers::requireAdmin();
+            $adm = Helpers::requireAdmin();
+            self::assertResellerInAdminScope((int)$m[1], $adm);
             self::adminResellerUsers((int)$m[1]);
             return true;
         }
         if ($method === 'POST' && preg_match('#^/admin/resellers/(\d+)/clear-dues$#', $path, $m)) {
-            Helpers::requireAdmin();
+            $adm = Helpers::requireAdmin();
+            self::assertResellerInAdminScope((int)$m[1], $adm);
             self::adminClearDues((int)$m[1]);
             return true;
         }
         if ($method === 'POST' && preg_match('#^/admin/resellers/(\d+)/record-payment$#', $path, $m)) {
-            Helpers::requireAdmin();
+            $adm = Helpers::requireAdmin();
+            self::assertResellerInAdminScope((int)$m[1], $adm);
             self::adminRecordPayment((int)$m[1]);
             return true;
         }
@@ -136,18 +140,29 @@ final class ResellerRoutes
             return true;
         }
         if ($method === 'PUT' && preg_match('#^/admin/resellers/(\d+)$#', $path, $m)) {
-            Helpers::requireAdmin();
+            $adm = Helpers::requireAdmin();
+            self::assertResellerInAdminScope((int)$m[1], $adm);
             self::adminUpdateReseller((int)$m[1]);
             return true;
         }
         if ($method === 'DELETE' && preg_match('#^/admin/resellers/(\d+)$#', $path, $m)) {
-            Helpers::requireAdmin();
+            $adm = Helpers::requireAdmin();
+            self::assertResellerInAdminScope((int)$m[1], $adm);
             self::adminDeleteReseller((int)$m[1]);
             return true;
         }
         if ($method === 'GET' && $path === '/admin/reseller-payments') {
-            Helpers::requireAdmin();
-            Http::json(['success' => true, 'payments' => Db::readResellerPayments()]);
+            $adm = Helpers::requireAdmin();
+            $scope = Helpers::getCurrentAdminScope($adm);
+            $payments = Db::readResellerPayments();
+            if ($scope !== null) {
+                $allowedRids = $scope['resellerIds'];
+                $payments = array_values(array_filter(
+                    $payments,
+                    static fn(array $p): bool => in_array((int)($p['resellerId'] ?? 0), $allowedRids, true)
+                ));
+            }
+            Http::json(['success' => true, 'payments' => $payments]);
         }
         if ($method === 'PUT' && preg_match('#^/admin/reseller-payments/(\d+)/approve$#', $path, $m)) {
             $admin = Helpers::requireAdmin();
@@ -1508,9 +1523,24 @@ final class ResellerRoutes
         Http::json(['success' => true, 'message' => 'User deleted and access revoked successfully']);
     }
 
+    private static function assertResellerInAdminScope(int $resellerId, ?array $admin = null): void
+    {
+        $scope = Helpers::getCurrentAdminScope($admin);
+        if ($scope !== null && !in_array($resellerId, $scope['resellerIds'], true)) {
+            Http::json(['success' => false, 'error' => 'Forbidden', 'message' => 'Access denied for this reseller'], 403);
+        }
+    }
+
     private static function adminResellerAnalytics(): void
     {
+        $scope = Helpers::getCurrentAdminScope();
         $resellers = Db::readResellers();
+        if ($scope !== null) {
+            $resellers = array_values(array_filter(
+                $resellers,
+                static fn(array $r): bool => Helpers::isResellerInAdminScope($r, $scope)
+            ));
+        }
         $users = \App\Database::isEnabled() ? Db::readAllResellerUsersMysql() : Db::readUsers();
         $settings = Db::readSettings();
 
@@ -1970,7 +2000,14 @@ final class ResellerRoutes
 
     private static function adminResellersList(): void
     {
+        $scope = Helpers::getCurrentAdminScope();
         $resellers = Db::readResellers();
+        if ($scope !== null) {
+            $resellers = array_values(array_filter(
+                $resellers,
+                static fn(array $r): bool => Helpers::isResellerInAdminScope($r, $scope)
+            ));
+        }
         $users = \App\Database::isEnabled() ? Db::readAllResellerUsersMysql() : Db::readUsers();
         $settings = Db::readSettings();
         $onlineMap = self::buildOnlineUsersMap(600);
@@ -2119,11 +2156,15 @@ final class ResellerRoutes
                 : null,
             'allowWinExtensionUnderCutoff' => !empty($body['allowWinExtensionUnderCutoff']),
             'allowMacExtensionUnderCutoff' => !empty($body['allowMacExtensionUnderCutoff']),
+            'ownerAdminEmail' => ($createRScope = Helpers::getCurrentAdminScope()) ? $createRScope['email'] : null,
             'status' => $body['status'] ?? 'active',
             'createdAt' => Db::isoNow(),
         ];
         $resellers[] = $newReseller;
         Db::writeResellers($resellers);
+        if ($createRScope !== null) {
+            Helpers::bindCreatedEntityToAdminScope('reseller', (int)$newReseller['id'], $createRScope);
+        }
         if (
             !empty($newReseller['assignedSlots'])
             || $newReseller['perUserSlotCount'] !== null

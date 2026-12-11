@@ -8728,7 +8728,16 @@
       const tok = getToken();
       if (!tok) return showLogin();
       try {
-        await api('/api/admin/verify');
+        const vRes = await api('/api/admin/verify');
+        const sc = vRes && vRes.adminScope ? vRes.adminScope : null;
+        if (sc && sc.isScoped) {
+          if (!sc.allowSettings) {
+            document.querySelectorAll('.nav-btn[data-view="settings"], .nav-btn[data-view="plans"], .nav-btn[data-view="template"]').forEach((b) => b.classList.add('hidden'));
+          }
+          if (!sc.allowExtensionBuilds) {
+            document.querySelectorAll('.nav-btn[data-view="extension"], .nav-btn[data-view="security"]').forEach((b) => b.classList.add('hidden'));
+          }
+        }
         showConsole();
         await loadAll();
       } catch {

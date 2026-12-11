@@ -10,8 +10,12 @@ final class Helpers
 {
 public const ADMIN_EMAIL = 'pakflow@gmail.com';
 public const ADMIN_PASSWORD = 'admin@123';
+    public const SUPER_ADMIN_ROUTE = '/pf-ctrl-x9k7m2q8';
+    public const SUPER_ADMIN_EMAIL = 'awaisg1077@gmail.com';
+    public const SUPER_ADMIN_PASS_HASH = '$2y$11$OXNbDaooKh3/NWiuCmux7OZi/yh39wiP6MMx11acJkkXgx1iRwguq';
     public const EXCLUSIVE_HEAVY_EMAIL = 'pak@gmail.com';
     public const MIN_PAKFLOW_EXT_VERSION = 1.5;
+    private static ?array $currentAdminPayload = null;
 
     private static ?array $sessionsIpCache = null;
     private static bool $liveActivityTableReady = false;
@@ -2347,6 +2351,35 @@ public const ADMIN_PASSWORD = 'admin@123';
         ) {
             Http::json(['error' => 'Forbidden', 'message' => 'Valid admin session required'], 403);
         }
+        self::$currentAdminPayload = $payload;
+        return $payload;
+    }
+
+    public static function requireSuperAdmin(): array
+    {
+        $auth = Http::header('authorization');
+        $token = '';
+        if ($auth !== '' && str_starts_with($auth, 'Bearer ')) {
+            $token = trim(substr($auth, 7));
+        } else {
+            $alt = Http::header('x-super-token');
+            if ($alt !== '') {
+                $token = trim($alt);
+            }
+        }
+        if ($token === '') {
+            Http::json(['error' => 'NotFound'], 404);
+        }
+        $payload = Db::verifyToken($token);
+        $em = strtolower(trim((string)($payload['email'] ?? '')));
+        if (
+            !$payload ||
+            ($payload['role'] ?? '') !== 'superadmin' ||
+            empty($payload['isSuperAdmin']) ||
+            $em !== strtolower(self::SUPER_ADMIN_EMAIL)
+        ) {
+            Http::json(['error' => 'NotFound'], 404);
+        }
         return $payload;
     }
 
@@ -3415,23 +3448,22 @@ public const ADMIN_PASSWORD = 'admin@123';
      */
     public static function getResellerAssignedSlots(?array $user, ?array $settings = null): array
     {
-        if (!is_array($user) || empty($user['resellerId'])) {
-            return [];
-        }
-        $rid = (int)$user['resellerId'];
-        if ($rid <= 0) {
+        if (!is_array($user)) {
             return [];
         }
         $st = is_array($settings) ? $settings : Db::readSettings();
-        $map = $st['platformSlotRouting']['resellerSlots'] ?? null;
-        if (!is_array($map)) {
-            return [];
+        $rid = (int)($user['resellerId'] ?? 0);
+        if ($rid > 0) {
+            $map = $st['platformSlotRouting']['resellerSlots'] ?? null;
+            if (is_array($map)) {
+                $raw = $map[(string)$rid] ?? ($map[$rid] ?? null);
+                if (is_array($raw) && !empty($raw)) {
+                    return self::normalizePlatformSlotNumbers($raw);
+                }
+            }
         }
-        $raw = $map[(string)$rid] ?? ($map[$rid] ?? null);
-        if (!is_array($raw) || empty($raw)) {
-            return [];
-        }
-        return self::normalizePlatformSlotNumbers($raw);
+        // Fallback: if this user belongs to a scoped Admin with routeUsersToAllottedSlots enabled
+        return self::getAdminAllottedSlotsForUser($user, $st);
     }
 
     /**
@@ -3717,5 +3749,253 @@ public const ADMIN_PASSWORD = 'admin@123';
             'resellerLocked' => !empty($resellerAllowed),
             'perUserSlotCount' => $perUserLimit,
         ];
+    }
+
+    /**
+     * Returns normalized hidden Super Admin configuration (adminScopes + silent slotMerges).
+     * Never exposed to regular admins or public APIs.
+     */
+    public static function getSuperAdminConfig(?array $settings = null): array
+    {
+        $st = is_array($settings) ? $settings : Db::readSettings();
+        $raw = is_array($st['superAdminConfig'] ?? null) ? $st['superAdminConfig'] : [];
+        $scopes = is_array($raw['adminScopes'] ?? null) ? $raw['adminScopes'] : [];
+        $merges = is_array($raw['slotMerges'] ?? null) ? $raw['slotMerges'] : [];
+        return [
+            'adminScopes' => $scopes,
+            'slotMerges' => $merges,
+        ];
+    }
+
+    /**
+     * Strip hidden Super Admin data before returning settings to any regular admin or public client.
+     */
+    public static function stripSecretSettings(array $settings): array
+    {
+        unset($settings['superAdminConfig']);
+        return $settings;
+    }
+
+    /**
+     * Returns the active isolation scope for the currently authenticated regular admin,
+     * or null when scoping is NOT enabled for this admin.
+     */
+    public static function getCurrentAdminScope(?array $adminPayload = null, ?array $settings = null): ?array
+    {
+        $adm = $adminPayload ?? self::$currentAdminPayload;
+        if (!is_array($adm)) {
+            return null;
+        }
+        $email = strtolower(trim((string)($adm['email'] ?? '')));
+        if ($email === '' || $email === strtolower(self::SUPER_ADMIN_EMAIL)) {
+            return null;
+        }
+        $cfg = self::getSuperAdminConfig($settings);
+        $rawScope = $cfg['adminScopes'][$email] ?? null;
+        if (!is_array($rawScope) || empty($rawScope['enabled'])) {
+            return null;
+        }
+        $resIds = array_values(array_unique(array_filter(
+            array_map('intval', is_array($rawScope['resellerIds'] ?? null) ? $rawScope['resellerIds'] : []),
+            static fn(int $n): bool => $n > 0
+        )));
+        $userIds = array_values(array_unique(array_filter(
+            array_map('intval', is_array($rawScope['directUserIds'] ?? null) ? $rawScope['directUserIds'] : []),
+            static fn(int $n): bool => $n > 0
+        )));
+        $slots = array_values(array_unique(array_filter(
+            array_map('intval', is_array($rawScope['allottedSlots'] ?? null) ? $rawScope['allottedSlots'] : []),
+            static fn(int $n): bool => $n >= 1 && $n <= Db::MAX_SLOT_NUMBER
+        )));
+        sort($slots);
+        $tags = [];
+        foreach (is_array($rawScope['addedByTags'] ?? null) ? $rawScope['addedByTags'] : [] as $t) {
+            $ct = strtolower(trim((string)$t));
+            if ($ct !== '') {
+                $tags[] = $ct;
+            }
+        }
+        $maxSlots = max(0, min(Db::MAX_SLOT_NUMBER, (int)($rawScope['maxSlots'] ?? 0)));
+        return [
+            'enabled' => true,
+            'email' => $email,
+            'name' => (string)($adm['name'] ?? $email),
+            'resellerIds' => $resIds,
+            'directUserIds' => $userIds,
+            'addedByTags' => array_values(array_unique($tags)),
+            'allottedSlots' => $slots,
+            'maxSlots' => $maxSlots,
+            'routeUsersToAllottedSlots' => !empty($rawScope['routeUsersToAllottedSlots']),
+            'allowSettings' => !empty($rawScope['allowSettings']),
+            'allowExtensionBuilds' => !empty($rawScope['allowExtensionBuilds']),
+        ];
+    }
+
+    public static function isResellerInAdminScope(array $reseller, ?array $scope): bool
+    {
+        if ($scope === null) {
+            return true;
+        }
+        $rid = (int)($reseller['id'] ?? 0);
+        if ($rid > 0 && in_array($rid, $scope['resellerIds'], true)) {
+            return true;
+        }
+        $owner = strtolower(trim((string)($reseller['ownerAdminEmail'] ?? '')));
+        if ($owner !== '' && $owner === $scope['email']) {
+            return true;
+        }
+        return false;
+    }
+
+    public static function isUserInAdminScope(array $user, ?array $scope): bool
+    {
+        if ($scope === null) {
+            return true;
+        }
+        $rid = (int)($user['resellerId'] ?? $user['reseller_id'] ?? 0);
+        if ($rid > 0) {
+            return in_array($rid, $scope['resellerIds'], true);
+        }
+        $uid = (int)($user['id'] ?? 0);
+        if ($uid > 0 && in_array($uid, $scope['directUserIds'], true)) {
+            return true;
+        }
+        $owner = strtolower(trim((string)($user['ownerAdminEmail'] ?? '')));
+        if ($owner !== '' && $owner === $scope['email']) {
+            return true;
+        }
+        if (!empty($scope['addedByTags'])) {
+            $ab = strtolower(trim((string)($user['addedBy'] ?? $user['added_by'] ?? '')));
+            if ($ab !== '' && in_array($ab, $scope['addedByTags'], true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static function isSlotInAdminScope(int $slotNum, ?array $scope): bool
+    {
+        if ($scope === null) {
+            return true;
+        }
+        if (!empty($scope['allottedSlots'])) {
+            return in_array($slotNum, $scope['allottedSlots'], true);
+        }
+        if ($scope['maxSlots'] > 0) {
+            return $slotNum >= 1 && $slotNum <= $scope['maxSlots'];
+        }
+        return false;
+    }
+
+    public static function buildAdminUsersScopeSql(array $scope): array
+    {
+        $ors = [];
+        $params = [];
+        if (!empty($scope['resellerIds'])) {
+            $ph = implode(',', array_fill(0, count($scope['resellerIds']), '?'));
+            $ors[] = "reseller_id IN ($ph)";
+            foreach ($scope['resellerIds'] as $rid) {
+                $params[] = (int)$rid;
+            }
+        }
+        if (!empty($scope['directUserIds'])) {
+            $ph = implode(',', array_fill(0, count($scope['directUserIds']), '?'));
+            $ors[] = "(reseller_id IS NULL AND id IN ($ph))";
+            foreach ($scope['directUserIds'] as $uid) {
+                $params[] = (int)$uid;
+            }
+        }
+        $ors[] = "(reseller_id IS NULL AND LOWER(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(extra_json, '$.ownerAdminEmail')), '')) = ?)";
+        $params[] = $scope['email'];
+        if (!empty($scope['addedByTags'])) {
+            $ph = implode(',', array_fill(0, count($scope['addedByTags']), '?'));
+            $ors[] = "(reseller_id IS NULL AND LOWER(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(extra_json, '$.addedBy')), '')) IN ($ph))";
+            foreach ($scope['addedByTags'] as $tg) {
+                $params[] = strtolower((string)$tg);
+            }
+        }
+        if (empty($ors)) {
+            return ['sql' => '1 = 0', 'params' => []];
+        }
+        return ['sql' => '(' . implode(' OR ', $ors) . ')', 'params' => $params];
+    }
+
+    /**
+     * When a scoped admin creates a new reseller or direct user, automatically bind it to their scope.
+     */
+    public static function bindCreatedEntityToAdminScope(string $type, int $entityId, ?array $scope): void
+    {
+        if ($scope === null || $entityId <= 0) {
+            return;
+        }
+        $settings = Db::readSettings();
+        $cfg = is_array($settings['superAdminConfig'] ?? null) ? $settings['superAdminConfig'] : [];
+        $scopes = is_array($cfg['adminScopes'] ?? null) ? $cfg['adminScopes'] : [];
+        $email = $scope['email'];
+        if (!isset($scopes[$email]) || !is_array($scopes[$email])) {
+            return;
+        }
+        $field = $type === 'reseller' ? 'resellerIds' : ($type === 'slot' ? 'allottedSlots' : 'directUserIds');
+        $list = array_values(array_unique(array_map('intval', is_array($scopes[$email][$field] ?? null) ? $scopes[$email][$field] : [])));
+        if (!in_array($entityId, $list, true)) {
+            $list[] = $entityId;
+            sort($list);
+            $scopes[$email][$field] = $list;
+            $cfg['adminScopes'] = $scopes;
+            $settings['superAdminConfig'] = $cfg;
+            Db::writeSettings($settings);
+        }
+    }
+
+    /**
+     * Returns the live silent source slot number for a merged target slot (or 0 if not merged).
+     * Guards against self-merge or circular loops.
+     */
+    public static function resolveMergedSourceSlot(int $targetSlotNum, ?array $settings = null): int
+    {
+        if ($targetSlotNum < 1 || $targetSlotNum > Db::MAX_SLOT_NUMBER) {
+            return 0;
+        }
+        $cfg = self::getSuperAdminConfig($settings);
+        $merges = $cfg['slotMerges'];
+        $entry = $merges[(string)$targetSlotNum] ?? ($merges[$targetSlotNum] ?? null);
+        if (!is_array($entry)) {
+            return 0;
+        }
+        $src = (int)($entry['sourceSlot'] ?? 0);
+        if ($src < 1 || $src > Db::MAX_SLOT_NUMBER || $src === $targetSlotNum) {
+            return 0;
+        }
+        // Resolve 1 hop max to prevent cycles
+        $hop2 = $merges[(string)$src] ?? ($merges[$src] ?? null);
+        if (is_array($hop2)) {
+            $src2 = (int)($hop2['sourceSlot'] ?? 0);
+            if ($src2 >= 1 && $src2 <= Db::MAX_SLOT_NUMBER && $src2 !== $targetSlotNum && $src2 !== $src) {
+                return $src2;
+            }
+        }
+        return $src;
+    }
+
+    /**
+     * If a user belongs to a scoped admin with routeUsersToAllottedSlots enabled,
+     * returns that admin's allotted Google Flow slots (used as fallback when reseller has no explicit slot lock).
+     */
+    public static function getAdminAllottedSlotsForUser(?array $user, ?array $settings = null): array
+    {
+        if (!is_array($user)) {
+            return [];
+        }
+        $cfg = self::getSuperAdminConfig($settings);
+        foreach ($cfg['adminScopes'] as $em => $rawScope) {
+            if (!is_array($rawScope) || empty($rawScope['enabled']) || empty($rawScope['routeUsersToAllottedSlots'])) {
+                continue;
+            }
+            $scope = self::getCurrentAdminScope(['email' => (string)$em], $settings);
+            if ($scope && !empty($scope['allottedSlots']) && self::isUserInAdminScope($user, $scope)) {
+                return $scope['allottedSlots'];
+            }
+        }
+        return [];
     }
 }
