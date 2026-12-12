@@ -388,6 +388,11 @@ final class SuperAdminRoutes
             }
         }
 
+        // Materialize any pre-allotted extra Google Flow slots (>= 16) so the admin immediately sees them ready
+        if (!empty($allottedSlots)) {
+            Db::ensureExtraFlowSlotsExist($allottedSlots);
+        }
+
         $cfg['adminScopes'] = $scopes;
         $settings['superAdminConfig'] = $cfg;
         Db::writeSettings($settings);

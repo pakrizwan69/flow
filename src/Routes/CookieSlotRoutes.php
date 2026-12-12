@@ -238,7 +238,23 @@ final class CookieSlotRoutes
             }
         }
 
-        $res = Db::createExtraSlots($mode, $count, $customName);
+        // Collect slot numbers reserved/allotted to OTHER scoped admins so dynamic creation NEVER collides
+        $reservedByOthers = [];
+        $saCfg = Helpers::getSuperAdminConfig();
+        $myScopeEmail = $scope !== null ? strtolower((string)($scope['email'] ?? '')) : '';
+        foreach ($saCfg['adminScopes'] as $scEm => $scRaw) {
+            if (!is_array($scRaw) || empty($scRaw['enabled'])) {
+                continue;
+            }
+            if ($myScopeEmail !== '' && strtolower((string)$scEm) === $myScopeEmail) {
+                continue;
+            }
+            foreach (is_array($scRaw['allottedSlots'] ?? null) ? $scRaw['allottedSlots'] : [] as $asn) {
+                $reservedByOthers[] = (int)$asn;
+            }
+        }
+
+        $res = Db::createExtraSlots($mode, $count, $customName, $reservedByOthers);
         $createdCount = count($res['created']);
         if ($createdCount === 0) {
             Http::json(['success' => false, 'error' => 'Maximum slot capacity (' . Db::MAX_SLOT_NUMBER . ') reached.'], 400);

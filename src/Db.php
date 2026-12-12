@@ -2511,7 +2511,7 @@ final class Db
         return $filtered;
     }
 
-    public static function createExtraSlots(string $mode = 'google_flow', int $count = 1, string $customName = ''): array
+    public static function createExtraSlots(string $mode = 'google_flow', int $count = 1, string $customName = '', array $reservedSlotNumbers = []): array
     {
         $isNano = in_array(strtolower(trim($mode)), ['nano', 'nano_banana', 'nanobanana'], true);
         $normMode = $isNano ? 'nano_banana' : 'google_flow';
@@ -2521,6 +2521,12 @@ final class Db
         $used = [];
         foreach ($existing as $s) {
             $used[(int)($s['slotNumber'] ?? 0)] = true;
+        }
+        foreach ($reservedSlotNumbers as $rsn) {
+            $ir = (int)$rsn;
+            if ($ir >= 1 && $ir <= self::MAX_SLOT_NUMBER) {
+                $used[$ir] = true;
+            }
         }
 
         $created = [];
@@ -2554,6 +2560,46 @@ final class Db
             'created' => $created,
             'slots' => self::readSlots(),
         ];
+    }
+
+    /**
+     * Ensures specific extra Google Flow slot numbers (>= 16) exist in cookie_slots.
+     * Used by Super Admin when pre-allotting slot ranges (e.g. 16-25) to an admin before creation.
+     */
+    public static function ensureExtraFlowSlotsExist(array $slotNumbers): void
+    {
+        $wanted = array_values(array_unique(array_filter(
+            array_map('intval', $slotNumbers),
+            static fn(int $n): bool => $n >= 16 && $n <= self::MAX_SLOT_NUMBER
+        )));
+        if (empty($wanted)) {
+            return;
+        }
+        $existing = self::readSlots();
+        $have = [];
+        foreach ($existing as $s) {
+            $have[(int)($s['slotNumber'] ?? 0)] = true;
+        }
+        $changed = false;
+        foreach ($wanted as $num) {
+            if (!isset($have[$num])) {
+                self::upsertSingleSlot([
+                    'slotNumber' => $num,
+                    'name' => "Server {$num} (Images)",
+                    'serverType' => 'Images',
+                    'mode' => 'google_flow',
+                    'status' => 'EMPTY',
+                    'cookieCount' => 0,
+                    'updatedAt' => null,
+                    'updatedBy' => 'Super Admin',
+                    'cookies' => [],
+                ], true);
+                $changed = true;
+            }
+        }
+        if ($changed) {
+            self::$slotsCache = null;
+        }
     }
 
     public static function deleteExtraSlot(int $slotNum): bool

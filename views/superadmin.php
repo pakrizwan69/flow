@@ -895,6 +895,8 @@ declare(strict_types=1);
           <div class="picker-toolbar">
             <label style="margin:0;">Allotted Cookie Slots (<span id="scSlotCount" class="mono">0</span> selected)</label>
             <div class="picker-actions">
+              <input id="scSlotRangeInput" class="input mono" type="text" placeholder="e.g. 16-25" style="width:105px;padding:5px 8px;font-size:11.5px;" />
+              <button type="button" class="btn btn-emerald btn-xs" id="scAddRangeBtn">+ Add Range</button>
               <button type="button" class="btn btn-ghost btn-xs" data-slot-range="1-5">S1–S5</button>
               <button type="button" class="btn btn-ghost btn-xs" data-slot-range="6-10">S6–S10</button>
               <button type="button" class="btn btn-ghost btn-xs" id="scSlotsUnassignedBtn">Unassigned</button>
@@ -1434,6 +1436,46 @@ declare(strict_types=1);
         cb.closest('.pick-chip')?.classList.add('checked');
       });
       updateScopeCounts();
+    });
+
+    $('scAddRangeBtn').addEventListener('click', () => {
+      const raw = ($('scSlotRangeInput').value || '').trim();
+      if (!raw) return showToast('Enter a slot number or range like 16-25');
+      const nums = [];
+      for (const part of raw.split(',')) {
+        const p = part.trim();
+        const m = p.match(/^(\d+)\s*-\s*(\d+)$/);
+        if (m) {
+          const a = Math.max(1, Math.min(250, Number(m[1])));
+          const b = Math.max(1, Math.min(250, Number(m[2])));
+          for (let n = Math.min(a, b); n <= Math.max(a, b); n++) nums.push(n);
+        } else if (/^\d+$/.test(p)) {
+          const n = Math.max(1, Math.min(250, Number(p)));
+          nums.push(n);
+        }
+      }
+      const unique = Array.from(new Set(nums)).filter((n) => !(n >= 11 && n <= 15));
+      if (!unique.length) return showToast('Valid Flow slots are 1-10 or 16-250 (11-15 are Nano Banana)');
+      const grid = $('scSlotsGrid');
+      let added = 0;
+      for (const n of unique) {
+        let chip = grid.querySelector(`.pick-chip[data-slot-num="${n}"]`);
+        if (!chip) {
+          chip = document.createElement('label');
+          chip.className = 'pick-chip checked';
+          chip.dataset.slotNum = String(n);
+          chip.dataset.slotUnassigned = '1';
+          chip.innerHTML = `<input type="checkbox" name="scSlot" value="${n}" checked /><span class="mono">S${n} <span class="dot-empty">○</span> (new)</span>`;
+          grid.appendChild(chip);
+          added++;
+        } else {
+          const cb = chip.querySelector('input');
+          if (cb && !cb.checked) { cb.checked = true; chip.classList.add('checked'); added++; }
+        }
+      }
+      $('scSlotRangeInput').value = '';
+      updateScopeCounts();
+      showToast(`Selected ${unique.length} Flow slot(s) (auto-creates new slots >=16 on Save)`);
     });
 
     $('scSlotsClearBtn').addEventListener('click', () => {
