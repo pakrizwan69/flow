@@ -136,10 +136,10 @@ if (($method === 'GET' || $method === 'HEAD') && str_starts_with($reqPath, '/dow
     // Desktop App Installer & Auto-Updater Feed (/downloads/desktop & /downloads/desktop/<file>)
     // Serves from local VPS cache (data/desktop_app/) or streams transparently from upstream release URL
     // so users NEVER see any GitHub repository URL in HTML, redirects, Network tab, or Chrome Downloads!
-    $isDesktopAppReq = ($reqPath === '/downloads/desktop' || str_starts_with($reqPath, '/downloads/desktop/'));
+    $isDesktopAppReq = ($reqPath === '/downloads/desktop' || $reqPath === '/downloads/desktop-app' || str_starts_with($reqPath, '/downloads/desktop/'));
     if ($isDesktopAppReq) {
         $deskDir = __DIR__ . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . 'desktop_app';
-        $subRel = $reqPath === '/downloads/desktop' ? '' : ltrim(substr($reqPath, strlen('/downloads/desktop/')), '/');
+        $subRel = ($reqPath === '/downloads/desktop' || $reqPath === '/downloads/desktop-app') ? '' : ltrim(substr($reqPath, strlen('/downloads/desktop/')), '/');
         $safeSubBase = $subRel !== '' ? basename($subRel) : '';
         if ($safeSubBase !== '' && !preg_match('/^[A-Za-z0-9._-]{1,120}\.(?:exe|dmg|zip|yml|yaml|blockmap)$/i', $safeSubBase)) {
             Http::json(['success' => false, 'error' => 'InvalidDesktopFile', 'message' => 'Invalid release file name.'], 400);

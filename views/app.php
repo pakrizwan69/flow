@@ -4338,7 +4338,7 @@ if (!headers_sent()) {
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
               <span id="heroMobileAppText"><?= $__pfMobLabel ?></span>
             </a>
-            <a href="/downloads/<?= $__pfExtZipName ?>" download="<?= $__pfExtZipName ?>" id="heroZipFallbackLink" style="display:none;align-items:center;gap:5px;font-size:12px;font-weight:600;color:#94a3b8;text-decoration:none;padding:6px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.08);background:rgba(255,255,255,0.03);">Manual ZIP (Mac / Mobile)</a>
+            <a href="/downloads/latest" download="<?= $__pfExtZipName ?>" id="heroZipFallbackLink" style="display:none;align-items:center;gap:5px;font-size:12px;font-weight:600;color:#94a3b8;text-decoration:none;padding:6px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.08);background:rgba(255,255,255,0.03);">Manual ZIP (Mac / Mobile)</a>
           </div>
         </div>
       </div>
@@ -4853,11 +4853,12 @@ if (!headers_sent()) {
             : { version: '<?= $__pfExtSafeVer ?>', fileName: '<?= $__pfExtZipName ?>', downloadUrl: '/downloads/latest' };
           const ver = String(flowExt.version || '<?= $__pfExtSafeVer ?>').replace(/^v/i, '');
           const fileName = String(flowExt.fileName || ('PakFlow_v' + ver + '.zip'));
-          const dlUrl = String(flowExt.downloadUrl || ('/downloads/' + fileName));
+          const rawDlUrl = String(flowExt.downloadUrl || '/downloads/latest').trim();
+          const dlUrl = /^\/downloads\/[^/]+\.zip$/i.test(rawDlUrl) ? '/downloads/latest' : (rawDlUrl || '/downloads/latest');
           const webStoreUrl = String(flowExt.webStoreUrl || '').trim();
           const storeCandidate = webStoreUrl || dlUrl;
           const isWebStore = /^https:\/\/(?:chromewebstore\.google\.com|chrome\.google\.com\/webstore)\//i.test(storeCandidate);
-          const zipFallbackHref = '/downloads/' + encodeURIComponent(fileName);
+          const zipFallbackHref = '/downloads/latest';
           const releaseText = flowExt.releaseNote
             ? ('PakFlow v' + ver + ' — ' + String(flowExt.releaseNote))
             : (isWebStore ? ('PakFlow 1-Click Chrome Extension is live') : ('PakFlow v' + ver + ' is live now'));
