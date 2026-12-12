@@ -1,12 +1,13 @@
 {
   "name": "pakflow-desktop",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "description": "PakFlow — Official High-Speed Desktop Studio for Google Flow AI",
   "author": "Flow by Pak",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
     "dev": "electron . --pakflow-dev",
+    "obfuscate:ci": "node scripts/obfuscate-build.js",
     "build:win": "electron-builder --win --x64",
     "build:mac": "electron-builder --mac"
   },
@@ -14,14 +15,17 @@
     "electron-updater": "^6.3.9"
   },
   "devDependencies": {
+    "@electron/fuses": "^1.8.0",
     "electron": "^35.1.5",
-    "electron-builder": "^25.1.8"
+    "electron-builder": "^25.1.8",
+    "javascript-obfuscator": "^4.1.1"
   },
   "build": {
     "appId": "com.flowbypak.desktop",
     "productName": "PakFlow",
     "copyright": "Copyright © 2026 Flow by Pak",
     "asar": true,
+    "afterPack": "scripts/afterPack.js",
     "compression": "maximum",
     "directories": {
       "output": "dist",

@@ -256,6 +256,15 @@ if (($method === 'GET' || $method === 'HEAD') && str_starts_with($reqPath, '/dow
                 header('Location: /public/downloads/' . rawurlencode($expectedFile), true, 302);
                 exit;
             }
+            // Fallback: if latest .exe isn't uploaded to dist/downloads yet, serve newest existing PakFlow-Setup-*.exe (never 404!)
+            $existingExes = glob($distDir . DIRECTORY_SEPARATOR . 'downloads' . DIRECTORY_SEPARATOR . 'PakFlow-Setup-*.exe') ?: [];
+            if (!empty($existingExes)) {
+                usort($existingExes, static fn(string $a, string $b): int => (@filemtime($b) ?: 0) <=> (@filemtime($a) ?: 0));
+                $fallbackExe = basename($existingExes[0]);
+                header('Cache-Control: no-cache, must-revalidate');
+                header('Location: /dist/downloads/' . rawurlencode($fallbackExe), true, 302);
+                exit;
+            }
         }
 
         // 2) For tiny files (latest.yml / .blockmap <= 2MB), serve from local cache or proxy safely (never holds PHP workers!)

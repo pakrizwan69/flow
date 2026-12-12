@@ -39,6 +39,10 @@ jobs:
         working-directory: desktop-app
         run: npm install --no-audit --no-fund
 
+      - name: Obfuscate Desktop App JS (Anti-Tamper)
+        working-directory: desktop-app
+        run: npm run obfuscate:ci
+
       - name: Build Windows Installer (.exe + latest.yml + .blockmap)
         working-directory: desktop-app
         run: npm run build:win
