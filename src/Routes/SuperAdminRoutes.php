@@ -175,6 +175,10 @@ final class SuperAdminRoutes
                     }
                 }
             }
+            $scAp = is_array($rawSc['accessPolicy'] ?? null) ? $rawSc['accessPolicy'] : [];
+            $scSh = is_array($rawSc['serverShuffle'] ?? null) ? $rawSc['serverShuffle'] : [];
+            $scPsr = is_array($rawSc['platformSlotRouting'] ?? null) ? $rawSc['platformSlotRouting'] : [];
+            $shuffleMode = !empty($scSh['enabled']) ? 'timer' : (!empty($scSh['equalMode']) ? 'equal' : 'off');
             $adminsOut[] = [
                 'id' => (int)($a['id'] ?? 0),
                 'name' => (string)($a['name'] ?? 'Admin'),
@@ -189,6 +193,13 @@ final class SuperAdminRoutes
                     'routeUsersToAllottedSlots' => !empty($rawSc['routeUsersToAllottedSlots']),
                     'allowSettings' => !empty($rawSc['allowSettings']),
                     'allowExtensionBuilds' => !empty($rawSc['allowExtensionBuilds']),
+                ],
+                'controls' => [
+                    'cutoffEnabled' => !empty($scAp['disableAllExtensions']),
+                    'allowMac' => !empty($scAp['allowMacExtensions']),
+                    'shuffleMode' => $shuffleMode,
+                    'platformRoutingEnabled' => !empty($scPsr['enabled']),
+                    'perUserCap' => max(0, (int)($scPsr['perUserSlotCount'] ?? 0)),
                 ],
                 'stats' => [
                     'resellerCount' => count($rIds),
