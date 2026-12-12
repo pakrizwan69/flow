@@ -219,6 +219,19 @@ if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
         cachedLaunchMode = changes.launchMode.newValue === "nano_banana" ? "nano_banana" : "google_flow";
         applyActionBadgeForMode(cachedLaunchMode);
       }
+      if (changes.isLoggedIn && (changes.isLoggedIn.newValue === false || changes.isLoggedIn.newValue === "false") && (changes.isLoggedIn.oldValue === true || changes.isLoggedIn.oldValue === "true")) {
+        bgStorageSet({
+          activeSlot: "",
+          selectedSlot: "",
+          currentSlot: "",
+          lastInjectedSlot: "",
+          pf_assigned_server: null,
+          pf_applied_shuffle_period: "",
+          pf_manual_slot: "",
+          pf_manual_slot_period: ""
+        });
+        return;
+      }
       // Auto-inject selected/active server cookies immediately when extension connects/logs in or slot changes
       if (Date.now() >= (globalThis.__pakflowSwitchLockUntil || 0)) {
         const loggedInFlip = Boolean(changes.isLoggedIn && (changes.isLoggedIn.newValue === true || changes.isLoggedIn.newValue === "true"));
@@ -339,10 +352,26 @@ if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
         return resp;
       }
     : null;
+  function computeShufflePeriodKey(shObj, fallbackDefaultSlotId) {
+    if (!shObj || typeof shObj !== "object") return "";
+    const epoch = Number(shObj.shuffleEpoch || 1);
+    const isEnabled = Boolean(shObj.shuffleEnabled || shObj.enabled);
+    if (isEnabled) {
+      return `${epoch}:${String(shObj.shufflePeriod || 0)}`;
+    }
+    if (shObj.equalMode) {
+      return `equal:${epoch}`;
+    }
+    const slotStr = shObj.defaultSlotId
+      ? String(shObj.defaultSlotId)
+      : (shObj.defaultSlot ? `slot_${Number(shObj.defaultSlot)}` : String(fallbackDefaultSlotId || "slot_1"));
+    return `static:${epoch}:${slotStr}`;
+  }
+
   function inspectBackendPolicyResponse(cleanPath, resp, respOrigin) {
     try {
       if (!resp || !resp.ok || typeof resp.clone !== "function") return;
-      if (!/\/api\/(?:slots(?:\/version)?|auth\/me|user\/me|settings\/public)$/i.test(cleanPath)) return;
+      if (!/\/api\/(?:slots(?:\/version)?|auth\/(?:me|login)|user\/(?:me|login)|settings\/public|cookies\/active)$/i.test(cleanPath)) return;
       resp.clone().json().then((payload) => {
         if (!payload || typeof payload !== "object") return;
         const minExt = payload.minExtVersion || payload.minVersion || "";
@@ -980,9 +1009,7 @@ if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
       ]);
       if (st.launchMode === "nano_banana") return { rotated: false };
 
-      const periodKey = assignedServer.shuffleEnabled
-        ? `${Number(assignedServer.shuffleEpoch || 1)}:${String(assignedServer.shufflePeriod || 0)}`
-        : `static:${Number(assignedServer.shuffleEpoch || 1)}:${String(assignedServer.defaultSlotId)}`;
+      const periodKey = computeShufflePeriodKey(assignedServer, assignedServer.defaultSlotId);
 
       // If user manually switched session during THIS exact shuffle period, keep their choice
       if (st.pf_manual_slot_period === periodKey && !opts.forceApply) {
@@ -1110,12 +1137,11 @@ if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
   globalThis.__pakflowMarkManualSlot = function (slotId) {
     bgStorageGet(["pf_assigned_server"]).then((st) => {
       const asrv = st.pf_assigned_server || {};
-      const periodKey = asrv.shuffleEnabled
-        ? `${Number(asrv.shuffleEpoch || 1)}:${Number(asrv.shufflePeriod || 0)}`
-        : `static:${Number(asrv.shuffleEpoch || 1)}:${String(asrv.defaultSlotId || slotId || "slot_1")}`;
+      const periodKey = computeShufflePeriodKey(asrv, asrv.defaultSlotId || slotId || "slot_1");
       bgStorageSet({
         pf_manual_slot: String(slotId || ""),
-        pf_manual_slot_period: periodKey
+        pf_manual_slot_period: periodKey,
+        pf_applied_shuffle_period: periodKey
       });
     });
   };
@@ -1291,7 +1317,7 @@ if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
           cachedLaunchMode = mode;
           applyActionBadgeForMode(mode);
 
-          const cur = await bgStorageGet(["activeSlot", "userToken", "isLoggedIn"]);
+          const cur = await bgStorageGet(["activeSlot", "userToken", "isLoggedIn", "pf_assigned_server"]);
           const curNum = parseInt(String(cur.activeSlot || "").replace(/\D/g, ""), 10);
 
           const isModeNanoNum = (n) => {
@@ -1300,8 +1326,16 @@ if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
             if (map[n] === "google_flow") return false;
             return n >= 11 && n <= 15;
           };
+          const assignedDefaultId = String(
+            msg.user?.assignedServer?.defaultSlotId ||
+            cur.pf_assigned_server?.defaultSlotId ||
+            ""
+          ).trim();
+          const assignedDefaultNum = parseInt(assignedDefaultId.replace(/\D/g, ""), 10);
           let requestedTargetSlot = "";
-          let initialFallbackSlot = "slot_1";
+          let initialFallbackSlot = (!isNaN(assignedDefaultNum) && assignedDefaultNum >= 1 && assignedDefaultNum <= 250 && !isModeNanoNum(assignedDefaultNum))
+            ? `slot_${assignedDefaultNum}`
+            : "slot_1";
           if (isNano) {
             const rawReq = String(msg.slotId || "").trim();
             const reqNum = rawReq && rawReq !== "auto" ? parseInt(rawReq.replace(/\D/g, ""), 10) : NaN;
@@ -1320,7 +1354,7 @@ if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
             } else if (!isNaN(curNum) && curNum >= 1 && curNum <= 250 && !isModeNanoNum(curNum)) {
               requestedTargetSlot = `slot_${curNum}`;
             } else {
-              requestedTargetSlot = "slot_1";
+              requestedTargetSlot = initialFallbackSlot;
             }
             initialFallbackSlot = requestedTargetSlot;
           }
@@ -1430,6 +1464,14 @@ if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
             flow_token: "",
             authToken: "",
             token: "",
+            activeSlot: "",
+            selectedSlot: "",
+            currentSlot: "",
+            lastInjectedSlot: "",
+            pf_assigned_server: null,
+            pf_applied_shuffle_period: "",
+            pf_manual_slot: "",
+            pf_manual_slot_period: "",
             pf_last_cookie_fp: "",
             pf_last_slots_ver: "",
             pf_last_slot_etag: "",
@@ -1563,6 +1605,11 @@ if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
               globalThis.__pakflowWorkingOrigin = cleanBase;
             }
             await bgStorageSet(patch);
+            if (msg.user && (msg.user.assignedServer || msg.user.accessPolicy)) {
+              await applyAssignedServerPolicy(msg.user.assignedServer || null, msg.user.accessPolicy || null, {
+                reloadFlowTabs: false
+              });
+            }
           }
           const jarOk = await hasCoreGoogleCookieInJar();
           if (msg.force || !jarOk || !lastLiveCookieFingerprint) {
@@ -1946,11 +1993,15 @@ if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
               if (!verOk) return;
             }
             if (vd?.serverShuffle && typeof vd.serverShuffle === "object" && mode === "google_flow") {
-              const prevSt = await bgStorageGet(["pf_assigned_server", "pf_applied_shuffle_period"]);
-              const remotePeriodKey = vd.serverShuffle.enabled
-                ? `${Number(vd.serverShuffle.shuffleEpoch || 1)}:${String(vd.serverShuffle.shufflePeriod || 0)}`
-                : `static:${Number(vd.serverShuffle.shuffleEpoch || 1)}:slot_${Number(vd.serverShuffle.defaultSlot || 1)}`;
-              if (prevSt.pf_applied_shuffle_period !== remotePeriodKey) {
+              const prevSt = await bgStorageGet(["pf_assigned_server", "pf_applied_shuffle_period", "pf_manual_slot_period"]);
+              const remotePeriodKey = computeShufflePeriodKey(
+                vd.serverShuffle,
+                `slot_${Number(vd.serverShuffle.defaultSlot || 1)}`
+              );
+              const alreadyHandledPeriod =
+                prevSt.pf_applied_shuffle_period === remotePeriodKey ||
+                prevSt.pf_manual_slot_period === remotePeriodKey;
+              if (!alreadyHandledPeriod) {
                 try {
                   const sr = await fetchFn(`${base}/api/slots?mode=flow&ext_v=${encodeURIComponent(extVer)}`, {
                     method: "GET",
@@ -2149,7 +2200,7 @@ if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
             } catch {}
           }
           const resolvedSlotId = `slot_${resolvedSlotNum}`;
-          await bgStorageSet({
+          const postSyncPatch = {
             activeSlot: resolvedSlotId,
             lastInjectedSlot: resolvedSlotId,
             lastSyncSlot: resolvedSlotNum,
@@ -2158,7 +2209,15 @@ if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
             lastInjectedCount: data.cookies.length,
             autoSyncStatus: "ACTIVE",
             lastSyncError: ""
-          });
+          };
+          if (data.assignedServer && typeof data.assignedServer === "object" && mode === "google_flow") {
+            postSyncPatch.pf_assigned_server = data.assignedServer;
+            const resolvedPKey = computeShufflePeriodKey(data.assignedServer, data.assignedServer.defaultSlotId || resolvedSlotId);
+            if (resolvedPKey) {
+              postSyncPatch.pf_applied_shuffle_period = resolvedPKey;
+            }
+          }
+          await bgStorageSet(postSyncPatch);
         }
       }
     } catch {
