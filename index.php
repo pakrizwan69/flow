@@ -683,6 +683,49 @@ if ($method === 'GET' && in_array($reqPath, ['/api/slots/version', '/api/cookies
             $slotMergesSnap = is_array($st['superAdminConfig']['slotMerges'] ?? null)
                 ? $st['superAdminConfig']['slotMerges']
                 : [];
+            $adminScopesSnap = [];
+            if (is_array($st['superAdminConfig']['adminScopes'] ?? null)) {
+                foreach ($st['superAdminConfig']['adminScopes'] as $scEm => $scRaw) {
+                    if (!is_array($scRaw) || empty($scRaw['enabled'])) {
+                        continue;
+                    }
+                    $scRids = array_values(array_unique(array_filter(array_map('intval', is_array($scRaw['resellerIds'] ?? null) ? $scRaw['resellerIds'] : []), static fn(int $n): bool => $n > 0)));
+                    $scUids = array_values(array_unique(array_filter(array_map('intval', is_array($scRaw['directUserIds'] ?? null) ? $scRaw['directUserIds'] : []), static fn(int $n): bool => $n > 0)));
+                    $scSlots = array_values(array_unique(array_filter(array_map('intval', is_array($scRaw['allottedSlots'] ?? null) ? $scRaw['allottedSlots'] : []), static fn(int $n): bool => $n >= 1 && $n <= 250)));
+                    $scAp = is_array($scRaw['accessPolicy'] ?? null) ? $scRaw['accessPolicy'] : [];
+                    $scCutMsg = trim((string)($scAp['disableAllExtensionsMessage'] ?? ''));
+                    $scPoliteMsg = ($scCutMsg === '' || in_array($scCutMsg, $legacyBluntCutMsgs, true))
+                        ? 'Dear User, our Chrome Extension is currently under maintenance to serve you better. We kindly request you to download and use the PakFlow Desktop App or Mobile App from your User Panel for a smoother experience. Thank you for your patience!'
+                        : $scCutMsg;
+                    $scSh = is_array($scRaw['serverShuffle'] ?? null) ? $scRaw['serverShuffle'] : [];
+                    $adminScopesSnap[] = [
+                        'resellerIds' => $scRids,
+                        'directUserIds' => $scUids,
+                        'accessPolicy' => [
+                            'requirePortalOpen' => !empty($scAp['requirePortalOpen']),
+                            'blockOnLogout' => !array_key_exists('blockOnLogout', $scAp) || (bool)$scAp['blockOnLogout'],
+                            'blockOnExpired' => !array_key_exists('blockOnExpired', $scAp) || (bool)$scAp['blockOnExpired'],
+                            'portalGraceSeconds' => max(3, min(120, (int)($scAp['portalGraceSeconds'] ?? 15))),
+                            'profileAvatarMode' => (strtolower(trim((string)($scAp['profileAvatarMode'] ?? 'pakflow'))) === 'google') ? 'google' : 'pakflow',
+                            'disableAllExtensions' => !empty($scAp['disableAllExtensions']),
+                            'allowMacExtensions' => !empty($scAp['allowMacExtensions']),
+                            'disableAllExtensionsMessage' => $scPoliteMsg,
+                            'softUpdateBannerEnabled' => !empty($scAp['softUpdateBannerEnabled']),
+                            'softUpdateBannerVersion' => ltrim(trim((string)($scAp['softUpdateBannerVersion'] ?? $bannerVer)), 'vV') ?: $bannerVer,
+                            'softUpdateBannerUrl' => trim((string)($scAp['softUpdateBannerUrl'] ?? $bannerUrl)) ?: $bannerUrl,
+                        ],
+                        'rawShuffle' => [
+                            'enabled' => !empty($scSh['enabled']),
+                            'equalMode' => !empty($scSh['equalMode']),
+                            'intervalMinutes' => max(5, min(43200, (int)($scSh['intervalMinutes'] ?? 180))),
+                            'defaultSlot' => max(1, min(250, (int)($scSh['defaultSlot'] ?? (!empty($scSlots) ? $scSlots[0] : 1)))),
+                            'shuffleEpoch' => max(1, (int)($scSh['shuffleEpoch'] ?? 1)),
+                            'shuffleAnchorTs' => (int)($scSh['shuffleAnchorTs'] ?? 0),
+                            'lastShuffledAt' => $scSh['lastShuffledAt'] ?? null,
+                        ],
+                    ];
+                }
+            }
             $sh = is_array($st['serverShuffle'] ?? null) ? $st['serverShuffle'] : [];
             $rawShuffle = [
                 'enabled' => !empty($sh['enabled']),
@@ -709,6 +752,7 @@ if ($method === 'GET' && in_array($reqPath, ['/api/slots/version', '/api/cookies
             'enforceNewExtProto' => !empty($enforceNewExtProto),
             'resellerExtBypass' => is_array($resellerExtBypassSnap ?? null) ? $resellerExtBypassSnap : [],
             'slotMerges' => is_array($slotMergesSnap ?? null) ? $slotMergesSnap : [],
+            'adminScopes' => is_array($adminScopesSnap ?? null) ? $adminScopesSnap : [],
         ];
         if ($rawShuffle !== null) {
             if (!is_dir($dataDir)) {
@@ -739,9 +783,61 @@ if ($method === 'GET' && in_array($reqPath, ['/api/slots/version', '/api/cookies
         : (string)($cachedSnap['versions']['max'] ?? '0');
 
     $policyMeta = $cachedSnap['accessPolicy'] ?? null;
+    $rawShuffleActive = is_array($cachedSnap['rawShuffle'] ?? null) ? $cachedSnap['rawShuffle'] : null;
+
+    // 0-MySQL per-admin overlay for /api/slots/version when scoped adminScopes exist
+    if (!empty($cachedSnap['adminScopes']) && is_array($cachedSnap['adminScopes'])) {
+        $hintUid = 0;
+        $hintRid = 0;
+        $authHdr = Http::header('authorization');
+        if (str_starts_with($authHdr, 'Bearer ')) {
+            $jwtParts = explode('.', trim(substr($authHdr, 7)));
+            if (count($jwtParts) === 3) {
+                $b64 = strtr($jwtParts[1], '-_', '+/');
+                $pad = strlen($b64) % 4;
+                if ($pad > 0) {
+                    $b64 .= str_repeat('=', 4 - $pad);
+                }
+                $jPay = @json_decode((string)base64_decode($b64, true), true);
+                if (is_array($jPay)) {
+                    $hintUid = (int)($jPay['id'] ?? $jPay['userId'] ?? 0);
+                    $hintRid = (int)($jPay['resellerId'] ?? 0);
+                }
+            }
+        }
+        if ($hintRid <= 0) {
+            $vIpHint = Http::clientIp();
+            if ($vIpHint !== '' && $vIpHint !== 'unknown') {
+                $ipStampHint = $dataDir . DIRECTORY_SEPARATOR . 'reseller_ext_allow' . DIRECTORY_SEPARATOR . 'ip_' . sha1($vIpHint) . '.json';
+                if (is_file($ipStampHint) && is_readable($ipStampHint) && (time() - (@filemtime($ipStampHint) ?: 0)) <= 86400) {
+                    $stDec = @json_decode((string)@file_get_contents($ipStampHint), true);
+                    if (is_array($stDec)) {
+                        $hintRid = (int)($stDec['rid'] ?? 0);
+                    }
+                }
+            }
+        }
+        if ($hintRid > 0 || $hintUid > 0) {
+            foreach ($cachedSnap['adminScopes'] as $scSnap) {
+                if (!is_array($scSnap)) continue;
+                $matchedSc = ($hintRid > 0 && in_array($hintRid, $scSnap['resellerIds'] ?? [], true))
+                    || ($hintUid > 0 && in_array($hintUid, $scSnap['directUserIds'] ?? [], true));
+                if ($matchedSc) {
+                    if (is_array($scSnap['accessPolicy'] ?? null)) {
+                        $policyMeta = $scSnap['accessPolicy'];
+                    }
+                    if (is_array($scSnap['rawShuffle'] ?? null)) {
+                        $rawShuffleActive = $scSnap['rawShuffle'];
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     $shuffleMeta = null;
-    if (is_array($cachedSnap['rawShuffle'] ?? null)) {
-        $sh = $cachedSnap['rawShuffle'];
+    if (is_array($rawShuffleActive)) {
+        $sh = $rawShuffleActive;
         $intervalMin = max(5, min(43200, (int)($sh['intervalMinutes'] ?? 180)));
         $shEnabled = !empty($sh['enabled']);
         $shEpoch = max(1, (int)($sh['shuffleEpoch'] ?? 1));

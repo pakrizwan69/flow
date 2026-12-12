@@ -356,7 +356,8 @@ final class SuperAdminRoutes
             }
         }
 
-        $prevDirectIds = is_array($scopes[$email]['directUserIds'] ?? null) ? $scopes[$email]['directUserIds'] : [];
+        $prevSc = is_array($scopes[$email] ?? null) ? $scopes[$email] : [];
+        $prevDirectIds = is_array($prevSc['directUserIds'] ?? null) ? $prevSc['directUserIds'] : [];
         $scopes[$email] = [
             'enabled' => $enabled,
             'resellerIds' => $resellerIds,
@@ -369,6 +370,12 @@ final class SuperAdminRoutes
             'allowExtensionBuilds' => !empty($body['allowExtensionBuilds']),
             'updatedAt' => Db::isoNow(),
         ];
+        // Preserve this admin's own isolated shuffle, platform routing & access policy settings!
+        foreach (['serverShuffle', 'platformSlotRouting', 'accessPolicy'] as $preserveKey) {
+            if (is_array($prevSc[$preserveKey] ?? null)) {
+                $scopes[$email][$preserveKey] = $prevSc[$preserveKey];
+            }
+        }
 
         $cfg['adminScopes'] = $scopes;
         $settings['superAdminConfig'] = $cfg;

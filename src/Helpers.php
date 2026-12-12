@@ -1605,6 +1605,13 @@ public const ADMIN_PASSWORD = 'admin@123';
 
     public static function resolveEffectiveAccessPolicyForClient(array $accessPolicy, ?array $user = null, ?array $settings = null): array
     {
+        if (is_array($user)) {
+            $effSettings = self::resolveEffectiveSettingsForUser($user, $settings);
+            if (is_array($effSettings['accessPolicy'] ?? null)) {
+                $accessPolicy = array_merge($accessPolicy, $effSettings['accessPolicy']);
+            }
+            $settings = $effSettings;
+        }
         $isMac = self::isRequestFromMacOS();
         $rawDisabled = !empty($accessPolicy['disableAllExtensions']);
         $allowMac = !empty($accessPolicy['allowMacExtensions']);
@@ -1631,6 +1638,9 @@ public const ADMIN_PASSWORD = 'admin@123';
     public static function isAllExtensionsDisabledForCurrentClient(?array $settings = null, ?array $user = null): bool
     {
         $st = is_array($settings) ? $settings : Db::readSettings();
+        if (is_array($user)) {
+            $st = self::resolveEffectiveSettingsForUser($user, $st);
+        }
         if (empty($st['accessPolicy']['disableAllExtensions'])) {
             return false;
         }
@@ -1643,9 +1653,12 @@ public const ADMIN_PASSWORD = 'admin@123';
         return true;
     }
 
-    public static function getAllExtensionsDisabledMessage(?array $settings = null): string
+    public static function getAllExtensionsDisabledMessage(?array $settings = null, ?array $user = null): string
     {
         $st = is_array($settings) ? $settings : Db::readSettings();
+        if (is_array($user)) {
+            $st = self::resolveEffectiveSettingsForUser($user, $st);
+        }
         $msg = trim((string)($st['accessPolicy']['disableAllExtensionsMessage'] ?? ''));
         $legacyBlunt = [
             'Chrome Extension access is currently disabled by Admin. Please use the PakFlow Desktop App or Mobile App from your User Panel.',
@@ -3406,7 +3419,7 @@ public const ADMIN_PASSWORD = 'admin@123';
 
     public static function getPerUserSlotCountLimit(?array $settings = null, ?array $user = null, ?string $platformOverride = null): int
     {
-        $st = is_array($settings) ? $settings : Db::readSettings();
+        $st = self::resolveEffectiveSettingsForUser($user, $settings);
         $cfg = is_array($st['platformSlotRouting'] ?? null) ? $st['platformSlotRouting'] : [];
 
         // 1. Per-Reseller explicit override (if key exists: 0 = explicit Show All, 1..50 = exact K; absent/null = Inherit)
@@ -3458,12 +3471,44 @@ public const ADMIN_PASSWORD = 'admin@123';
             if (is_array($map)) {
                 $raw = $map[(string)$rid] ?? ($map[$rid] ?? null);
                 if (is_array($raw) && !empty($raw)) {
-                    return self::normalizePlatformSlotNumbers($raw);
+                    $resSlots = self::normalizePlatformSlotNumbers($raw);
+                    $adminAllotted = self::getAdminAllottedSlotsForUser($user, $st);
+                    if (!empty($adminAllotted)) {
+                        $bounded = array_values(array_intersect($resSlots, $adminAllotted));
+                        if (!empty($bounded)) {
+                            return $bounded;
+                        }
+                    }
+                    return $resSlots;
                 }
             }
         }
-        // Fallback: if this user belongs to a scoped Admin with routeUsersToAllottedSlots enabled
-        return self::getAdminAllottedSlotsForUser($user, $st);
+        return [];
+    }
+
+    /**
+     * Resolves the effective allowed Flow slot numbers for a user+platform:
+     * 1. Explicit reseller dedicated slots (bounded to owner admin's allotted slots if scoped)
+     * 2. Owner admin's (or global) platform slot routing (bounded to owner admin's allotted slots if scoped)
+     * 3. Owner admin's allotted slots (when routeUsersToAllottedSlots is enabled)
+     */
+    public static function getEffectiveAllowedSlotsForUser(?array $user, ?array $settings = null, ?string $platformOverride = null): array
+    {
+        $st = self::resolveEffectiveSettingsForUser($user, $settings);
+        $resellerAllowed = self::getResellerAssignedSlots($user, $st);
+        if (!empty($resellerAllowed)) {
+            return $resellerAllowed;
+        }
+        $adminAllotted = self::getAdminAllottedSlotsForUser($user, $st);
+        $platformAllowed = self::getPlatformAllowedSlots($st, $platformOverride);
+        if (!empty($platformAllowed)) {
+            if (!empty($adminAllotted)) {
+                $bounded = array_values(array_intersect($platformAllowed, $adminAllotted));
+                return !empty($bounded) ? $bounded : $adminAllotted;
+            }
+            return $platformAllowed;
+        }
+        return $adminAllotted;
     }
 
     /**
@@ -3473,7 +3518,7 @@ public const ADMIN_PASSWORD = 'admin@123';
      */
     public static function computePerUserVisibleSlotNumbers(?array $user, array $candidateFlowSlots, ?array $settings = null, ?string $platformOverride = null): array
     {
-        $st = is_array($settings) ? $settings : Db::readSettings();
+        $st = self::resolveEffectiveSettingsForUser($user, $settings);
         $k = self::getPerUserSlotCountLimit($st, $user, $platformOverride);
         if ($k <= 0) {
             return [];
@@ -3549,9 +3594,8 @@ public const ADMIN_PASSWORD = 'admin@123';
 
     public static function scopeFlowSlotsForClient(array $flowSlots, ?array $settings = null, ?string $platformOverride = null, ?array $user = null): array
     {
-        $st = is_array($settings) ? $settings : Db::readSettings();
-        $resellerAllowed = self::getResellerAssignedSlots($user, $st);
-        $allowed = !empty($resellerAllowed) ? $resellerAllowed : self::getPlatformAllowedSlots($st, $platformOverride);
+        $st = self::resolveEffectiveSettingsForUser($user, $settings);
+        $allowed = self::getEffectiveAllowedSlotsForUser($user, $st, $platformOverride);
         $scoped = $flowSlots;
         if (!empty($allowed)) {
             $filtered = array_values(array_filter(
@@ -3584,7 +3628,7 @@ public const ADMIN_PASSWORD = 'admin@123';
 
     public static function computeUserAssignedSlot(?array $user, array $slots, ?array $settings = null): array
     {
-        $settings = $settings ?? Db::readSettings();
+        $settings = self::resolveEffectiveSettingsForUser($user, $settings);
         $defaults = Db::defaultSettings()['serverShuffle'];
         $cfg = array_merge($defaults, is_array($settings['serverShuffle'] ?? null) ? $settings['serverShuffle'] : []);
 
@@ -3617,7 +3661,7 @@ public const ADMIN_PASSWORD = 'admin@123';
 
         $platformGroup = self::detectClientPlatformForSlots();
         $resellerAllowed = self::getResellerAssignedSlots($user, $settings);
-        $platformAllowed = !empty($resellerAllowed) ? $resellerAllowed : self::getPlatformAllowedSlots($settings, $platformGroup);
+        $platformAllowed = self::getEffectiveAllowedSlotsForUser($user, $settings, $platformGroup);
         if (!empty($platformAllowed)) {
             $platformFilteredActive = array_values(array_intersect($activeNums, $platformAllowed));
             if (!empty($platformFilteredActive)) {
@@ -3975,6 +4019,132 @@ public const ADMIN_PASSWORD = 'admin@123';
             }
         }
         return $src;
+    }
+
+    /**
+     * Finds the enabled scoped Admin that owns this user (by resellerId, directUserIds, ownerAdminEmail, or addedByTags).
+     * Returns ['email' => string, 'scope' => array, 'raw' => array] or null if the user is unscoped/global.
+     */
+    public static function findOwnerAdminScopeRawForUser(?array $user, ?array $settings = null): ?array
+    {
+        if (!is_array($user)) {
+            return null;
+        }
+        $cfg = self::getSuperAdminConfig($settings);
+        foreach ($cfg['adminScopes'] as $em => $rawScope) {
+            if (!is_array($rawScope) || empty($rawScope['enabled'])) {
+                continue;
+            }
+            $scope = self::getCurrentAdminScope(['email' => (string)$em], $settings);
+            if ($scope && self::isUserInAdminScope($user, $scope)) {
+                return [
+                    'email' => strtolower((string)$em),
+                    'scope' => $scope,
+                    'raw' => $rawScope,
+                ];
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Returns a settings array with per-admin isolated overrides (serverShuffle, platformSlotRouting, accessPolicy)
+     * overlaid for the scoped Admin that owns $user. Unscoped users receive global $settings untouched.
+     */
+    public static function resolveEffectiveSettingsForUser(?array $user, ?array $settings = null): array
+    {
+        $st = is_array($settings) ? $settings : Db::readSettings();
+        if (!is_array($user)) {
+            return $st;
+        }
+        $owner = self::findOwnerAdminScopeRawForUser($user, $st);
+        if ($owner === null) {
+            return $st;
+        }
+        $raw = $owner['raw'];
+        $scope = $owner['scope'];
+        $defaults = Db::defaultSettings();
+
+        // 1. Per-Admin Server Shuffle / Equal Split
+        $defShuffle = $defaults['serverShuffle'];
+        if (!empty($scope['allottedSlots'])) {
+            $defShuffle['defaultSlot'] = (int)$scope['allottedSlots'][0];
+        }
+        $st['serverShuffle'] = is_array($raw['serverShuffle'] ?? null)
+            ? array_merge($defShuffle, $raw['serverShuffle'])
+            : $defShuffle;
+
+        // 2. Per-Admin Platform Slot Routing (preserve global reseller maps since resellerIds are exclusive per admin)
+        $globalPsr = is_array($st['platformSlotRouting'] ?? null) ? $st['platformSlotRouting'] : [];
+        $resellerMaps = [
+            'resellerSlots' => is_array($globalPsr['resellerSlots'] ?? null) ? $globalPsr['resellerSlots'] : [],
+            'resellerPerUserCount' => is_array($globalPsr['resellerPerUserCount'] ?? null) ? $globalPsr['resellerPerUserCount'] : [],
+            'resellerExtBypass' => is_array($globalPsr['resellerExtBypass'] ?? null) ? $globalPsr['resellerExtBypass'] : [],
+        ];
+        $adminPsr = is_array($raw['platformSlotRouting'] ?? null) ? $raw['platformSlotRouting'] : [];
+        unset($adminPsr['resellerSlots'], $adminPsr['resellerPerUserCount'], $adminPsr['resellerExtBypass']);
+        $st['platformSlotRouting'] = array_merge($defaults['platformSlotRouting'], $adminPsr, $resellerMaps);
+
+        // 3. Per-Admin Access Policy (Extension Cutoff, Mac Allow, Cutoff Message, Avatar Mode, etc.)
+        $st['accessPolicy'] = is_array($raw['accessPolicy'] ?? null)
+            ? array_merge($defaults['accessPolicy'], $raw['accessPolicy'])
+            : $defaults['accessPolicy'];
+
+        return $st;
+    }
+
+    /**
+     * Reads a control section ('serverShuffle', 'platformSlotRouting', 'accessPolicy') for the current admin:
+     * - Unscoped admin -> reads global settings[$section]
+     * - Scoped admin -> reads their isolated superAdminConfig.adminScopes[$email][$section]
+     */
+    public static function getScopedAdminSection(array $settings, ?array $scope, string $section): array
+    {
+        $defaults = Db::defaultSettings()[$section] ?? [];
+        if ($scope === null) {
+            return array_merge($defaults, is_array($settings[$section] ?? null) ? $settings[$section] : []);
+        }
+        $email = $scope['email'];
+        $rawSc = is_array($settings['superAdminConfig']['adminScopes'][$email] ?? null)
+            ? $settings['superAdminConfig']['adminScopes'][$email]
+            : [];
+        $base = $defaults;
+        if ($section === 'serverShuffle' && !empty($scope['allottedSlots'])) {
+            $base['defaultSlot'] = (int)$scope['allottedSlots'][0];
+        }
+        $merged = is_array($rawSc[$section] ?? null) ? array_merge($base, $rawSc[$section]) : $base;
+        if ($section === 'platformSlotRouting') {
+            $globalPsr = is_array($settings['platformSlotRouting'] ?? null) ? $settings['platformSlotRouting'] : [];
+            $merged['resellerSlots'] = is_array($globalPsr['resellerSlots'] ?? null) ? $globalPsr['resellerSlots'] : [];
+            $merged['resellerPerUserCount'] = is_array($globalPsr['resellerPerUserCount'] ?? null) ? $globalPsr['resellerPerUserCount'] : [];
+            $merged['resellerExtBypass'] = is_array($globalPsr['resellerExtBypass'] ?? null) ? $globalPsr['resellerExtBypass'] : [];
+        }
+        return $merged;
+    }
+
+    /**
+     * Writes a control section ('serverShuffle', 'platformSlotRouting', 'accessPolicy') for the current admin:
+     * - Unscoped admin -> writes global settings[$section]
+     * - Scoped admin -> writes ONLY to superAdminConfig.adminScopes[$email][$section]
+     */
+    public static function setScopedAdminSection(array &$settings, ?array $scope, string $section, array $value): void
+    {
+        if ($scope === null) {
+            $settings[$section] = $value;
+            return;
+        }
+        $email = $scope['email'];
+        if (!isset($settings['superAdminConfig']) || !is_array($settings['superAdminConfig'])) {
+            $settings['superAdminConfig'] = ['adminScopes' => [], 'slotMerges' => []];
+        }
+        if (!isset($settings['superAdminConfig']['adminScopes'][$email]) || !is_array($settings['superAdminConfig']['adminScopes'][$email])) {
+            $settings['superAdminConfig']['adminScopes'][$email] = ['enabled' => true];
+        }
+        if ($section === 'platformSlotRouting') {
+            // Keep reseller maps in global platformSlotRouting (already filtered/owned by resellerId)
+            unset($value['resellerSlots'], $value['resellerPerUserCount'], $value['resellerExtBypass']);
+        }
+        $settings['superAdminConfig']['adminScopes'][$email][$section] = $value;
     }
 
     /**

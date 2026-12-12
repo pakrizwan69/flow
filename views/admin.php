@@ -8739,7 +8739,7 @@
             document.querySelectorAll('.nav-btn[data-view="settings"], .nav-btn[data-view="plans"], .nav-btn[data-view="template"]').forEach((b) => b.classList.add('hidden'));
           }
           if (!sc.allowExtensionBuilds) {
-            document.querySelectorAll('.nav-btn[data-view="extension"], .nav-btn[data-view="security"]').forEach((b) => b.classList.add('hidden'));
+            document.querySelectorAll('.nav-btn[data-view="extension"]').forEach((b) => b.classList.add('hidden'));
           }
         }
         showConsole();

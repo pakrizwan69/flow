@@ -261,7 +261,14 @@ final class AdminRoutes
         }
         if ($method === 'GET' && $path === '/admin/settings') {
             Helpers::requireAdmin();
-            $s = Helpers::stripSecretSettings(Db::readSettings());
+            $rawAll = Db::readSettings();
+            $scope = Helpers::getCurrentAdminScope(null, $rawAll);
+            $s = Helpers::stripSecretSettings($rawAll);
+            if ($scope !== null) {
+                $s['accessPolicy'] = Helpers::getScopedAdminSection($rawAll, $scope, 'accessPolicy');
+                $s['serverShuffle'] = Helpers::getScopedAdminSection($rawAll, $scope, 'serverShuffle');
+                $s['platformSlotRouting'] = Helpers::getScopedAdminSection($rawAll, $scope, 'platformSlotRouting');
+            }
             $eff = self::resolveEffectiveAppConfigs($s);
             $s['desktopApp'] = $eff['desktopApp'];
             $s['mobileApp'] = $eff['mobileApp'];
@@ -2005,8 +2012,15 @@ final class AdminRoutes
     private static function adminGetControlsConfig(): void
     {
         $settings = Db::readSettings();
+        $scope = Helpers::getCurrentAdminScope(null, $settings);
         $defaults = Db::defaultSettings();
         $slots = Db::readSlotsByMode('google_flow');
+        if ($scope !== null) {
+            $slots = array_values(array_filter(
+                $slots,
+                static fn(array $s): bool => Helpers::isSlotInAdminScope((int)($s['slotNumber'] ?? 0), $scope)
+            ));
+        }
         $slotSummary = array_map(static fn(array $s): array => [
             'slotNumber' => (int)$s['slotNumber'],
             'name' => (string)($s['name'] ?? ("Server " . $s['slotNumber'])),
@@ -2015,7 +2029,7 @@ final class AdminRoutes
         ], $slots);
 
         $extSrcDir = dirname(__DIR__, 2) . '/extension-src';
-        $shuffleCfg = array_merge($defaults['serverShuffle'], is_array($settings['serverShuffle'] ?? null) ? $settings['serverShuffle'] : []);
+        $shuffleCfg = Helpers::getScopedAdminSection($settings, $scope, 'serverShuffle');
         $now = time();
         $intervalSec = max(5, min(43200, (int)($shuffleCfg['intervalMinutes'] ?? 60))) * 60;
         $anchor = (int)($shuffleCfg['shuffleAnchorTs'] ?? 0);
@@ -2041,9 +2055,9 @@ final class AdminRoutes
             'minExtVersion' => $extRange['min'],
             'maxExtVersion' => trim((string)($settings['maxExtVersion'] ?? '')),
             'effectiveMaxExtVersion' => $extRange['max'],
-            'accessPolicy' => array_merge($defaults['accessPolicy'], is_array($settings['accessPolicy'] ?? null) ? $settings['accessPolicy'] : []),
+            'accessPolicy' => Helpers::getScopedAdminSection($settings, $scope, 'accessPolicy'),
             'serverShuffle' => $shuffleCfg,
-            'platformSlotRouting' => array_merge($defaults['platformSlotRouting'], is_array($settings['platformSlotRouting'] ?? null) ? $settings['platformSlotRouting'] : []),
+            'platformSlotRouting' => Helpers::getScopedAdminSection($settings, $scope, 'platformSlotRouting'),
             'smtp' => (static function () use ($defaults, $settings): array {
                 $sc = array_merge($defaults['smtp'], is_array($settings['smtp'] ?? null) ? $settings['smtp'] : []);
                 $hasPass = trim((string)($sc['pass'] ?? '')) !== '';
@@ -2062,8 +2076,8 @@ final class AdminRoutes
     {
         $body = Http::body();
         $settings = Db::readSettings();
-        $defaults = Db::defaultSettings()['accessPolicy'];
-        $cur = array_merge($defaults, is_array($settings['accessPolicy'] ?? null) ? $settings['accessPolicy'] : []);
+        $scope = Helpers::getCurrentAdminScope(null, $settings);
+        $cur = Helpers::getScopedAdminSection($settings, $scope, 'accessPolicy');
         $rawGuard = strtolower(trim((string)($body['multiSlotScrapeGuard'] ?? ($cur['multiSlotScrapeGuard'] ?? 'alert'))));
         if (!in_array($rawGuard, ['off', 'alert', 'throttle'], true)) {
             $rawGuard = 'alert';
@@ -2108,7 +2122,7 @@ final class AdminRoutes
             'profileAvatarMode' => $rawAvatarMode,
             'updatedAt' => Db::isoNow(),
         ];
-        $settings['accessPolicy'] = $next;
+        Helpers::setScopedAdminSection($settings, $scope, 'accessPolicy', $next);
         Db::writeSettings($settings);
         Http::json(['success' => true, 'message' => 'Flow access lock & cookie security policy updated!', 'accessPolicy' => $next]);
     }
@@ -2117,15 +2131,20 @@ final class AdminRoutes
     {
         $body = Http::body();
         $settings = Db::readSettings();
-        $defaults = Db::defaultSettings()['serverShuffle'];
-        $cur = array_merge($defaults, is_array($settings['serverShuffle'] ?? null) ? $settings['serverShuffle'] : []);
+        $scope = Helpers::getCurrentAdminScope(null, $settings);
+        $cur = Helpers::getScopedAdminSection($settings, $scope, 'serverShuffle');
         $pool = $cur['poolSlots'] ?? [];
         if (array_key_exists('poolSlots', $body) && is_array($body['poolSlots'])) {
             $pool = array_values(array_unique(array_filter(
                 array_map('intval', $body['poolSlots']),
-                static fn(int $n): bool => $n >= 1 && $n <= Db::MAX_SLOT_NUMBER
+                static fn(int $n): bool => $n >= 1 && $n <= Db::MAX_SLOT_NUMBER && Helpers::isSlotInAdminScope($n, $scope)
             )));
             sort($pool);
+        } elseif ($scope !== null && is_array($pool)) {
+            $pool = array_values(array_filter(
+                array_map('intval', $pool),
+                static fn(int $n): bool => Helpers::isSlotInAdminScope($n, $scope)
+            ));
         }
         $now = time();
         $nextEnabled = array_key_exists('enabled', $body) ? (bool)$body['enabled'] : (bool)$cur['enabled'];
@@ -2140,13 +2159,17 @@ final class AdminRoutes
         $bucket = (int)floor(max(0, $now - $anchor) / $intervalSec);
         $nextShuffleTs = $anchor + (($bucket + 1) * $intervalSec);
 
+        $rawDefSlot = array_key_exists('defaultSlot', $body) ? max(1, min(Db::MAX_SLOT_NUMBER, (int)$body['defaultSlot'])) : (int)($cur['defaultSlot'] ?? 1);
+        if ($scope !== null && !Helpers::isSlotInAdminScope($rawDefSlot, $scope)) {
+            $rawDefSlot = !empty($scope['allottedSlots']) ? (int)$scope['allottedSlots'][0] : 1;
+        }
         $clearEqual = !empty($body['clearEqualMode']) || $nextEnabled;
         $next = [
             'enabled' => $nextEnabled,
             'intervalMinutes' => $nextInterval,
             'shuffleEpoch' => max(1, (int)($cur['shuffleEpoch'] ?? 1)),
             'shuffleAnchorTs' => $anchor,
-            'defaultSlot' => array_key_exists('defaultSlot', $body) ? max(1, min(Db::MAX_SLOT_NUMBER, (int)$body['defaultSlot'])) : (int)($cur['defaultSlot'] ?? 1),
+            'defaultSlot' => $rawDefSlot,
             'poolSlots' => $pool,
             'lastShuffledAt' => $cur['lastShuffledAt'] ?? null,
             'equalMode' => $clearEqual ? false : !empty($cur['equalMode']),
@@ -2155,7 +2178,7 @@ final class AdminRoutes
             'equalAssignedAt' => $clearEqual ? null : ($cur['equalAssignedAt'] ?? null),
             'updatedAt' => Db::isoNow(),
         ];
-        $settings['serverShuffle'] = $next;
+        Helpers::setScopedAdminSection($settings, $scope, 'serverShuffle', $next);
         Db::writeSettings($settings);
         $next['serverTime'] = $now;
         $next['nextShuffleTs'] = $nextShuffleTs;
@@ -2168,14 +2191,14 @@ final class AdminRoutes
     {
         $body = Http::body();
         $settings = Db::readSettings();
-        $defaults = Db::defaultSettings()['platformSlotRouting'];
-        $cur = array_merge($defaults, is_array($settings['platformSlotRouting'] ?? null) ? $settings['platformSlotRouting'] : []);
+        $scope = Helpers::getCurrentAdminScope(null, $settings);
+        $cur = Helpers::getScopedAdminSection($settings, $scope, 'platformSlotRouting');
 
         $validFlowSlots = [];
         $activeFlowMap = [];
         foreach (Db::readSlotsMetaByMode('google_flow') as $s) {
             $n = (int)($s['slotNumber'] ?? 0);
-            if ($n >= 1 && $n <= Db::MAX_SLOT_NUMBER) {
+            if ($n >= 1 && $n <= Db::MAX_SLOT_NUMBER && Helpers::isSlotInAdminScope($n, $scope)) {
                 $validFlowSlots[$n] = true;
                 if (($s['status'] ?? '') === 'ACTIVE' && (int)($s['cookieCount'] ?? 0) > 0) {
                     $activeFlowMap[$n] = true;
@@ -2205,13 +2228,12 @@ final class AdminRoutes
         $perUserSlotEpoch = max(1, (int)($cur['perUserSlotEpoch'] ?? 1));
         if (!empty($body['reshufflePerUser'])) {
             $perUserSlotEpoch++;
-            // Advance global shuffleEpoch in lockstep so /api/slots/version and /api/slots match cleanly
+            // Advance this admin's (or global) shuffleEpoch in lockstep so /api/slots/version and /api/slots match cleanly
             // and trigger a single clean switch on open Desktop/Extension clients without a 45s loop.
-            $shDef = Db::defaultSettings()['serverShuffle'];
-            $shCur = array_merge($shDef, is_array($settings['serverShuffle'] ?? null) ? $settings['serverShuffle'] : []);
+            $shCur = Helpers::getScopedAdminSection($settings, $scope, 'serverShuffle');
             $shCur['shuffleEpoch'] = max(1, (int)($shCur['shuffleEpoch'] ?? 1)) + 1;
             $shCur['lastShuffledAt'] = Db::isoNow();
-            $settings['serverShuffle'] = $shCur;
+            Helpers::setScopedAdminSection($settings, $scope, 'serverShuffle', $shCur);
         }
 
         $next = [
@@ -2231,7 +2253,7 @@ final class AdminRoutes
             'perUserSlotEpoch' => $perUserSlotEpoch,
             'updatedAt' => Db::isoNow(),
         ];
-        $settings['platformSlotRouting'] = $next;
+        Helpers::setScopedAdminSection($settings, $scope, 'platformSlotRouting', $next);
         Db::writeSettings($settings);
 
         $emptyWarnings = [];
@@ -2365,8 +2387,8 @@ final class AdminRoutes
     {
         $body = Http::body();
         $settings = Db::readSettings();
-        $defaults = Db::defaultSettings()['serverShuffle'];
-        $cur = array_merge($defaults, is_array($settings['serverShuffle'] ?? null) ? $settings['serverShuffle'] : []);
+        $scope = Helpers::getCurrentAdminScope(null, $settings);
+        $cur = Helpers::getScopedAdminSection($settings, $scope, 'serverShuffle');
         $slots = Db::readSlots();
 
         // Build eligible ACTIVE Google Flow servers (with >= 3 cookies, fallback > 0)
@@ -2374,6 +2396,9 @@ final class AdminRoutes
         $activeNums = [];
         foreach ($slots as $s) {
             $num = (int)($s['slotNumber'] ?? 0);
+            if (!Helpers::isSlotInAdminScope($num, $scope)) {
+                continue;
+            }
             $cnt = (int)($s['cookieCount'] ?? count($s['cookies'] ?? []));
             $slotNames[$num] = (string)($s['name'] ?? ("Server {$num}"));
             if ($num >= 1 && $num <= Db::MAX_SLOT_NUMBER && !Db::isNanoSlot($s) && ($s['status'] ?? '') === 'ACTIVE' && $cnt >= 3) {
@@ -2383,6 +2408,9 @@ final class AdminRoutes
         if (empty($activeNums)) {
             foreach ($slots as $s) {
                 $num = (int)($s['slotNumber'] ?? 0);
+                if (!Helpers::isSlotInAdminScope($num, $scope)) {
+                    continue;
+                }
                 $cnt = (int)($s['cookieCount'] ?? count($s['cookies'] ?? []));
                 if ($num >= 1 && $num <= Db::MAX_SLOT_NUMBER && !Db::isNanoSlot($s) && ($s['status'] ?? '') === 'ACTIVE' && $cnt > 0) {
                     $activeNums[] = $num;
@@ -2441,6 +2469,9 @@ final class AdminRoutes
         $idx = 0;
         foreach ($users as $u) {
             if (($u['role'] ?? '') === 'admin') {
+                continue;
+            }
+            if ($scope !== null && !Helpers::isUserInAdminScope($u, $scope)) {
                 continue;
             }
             $uid = (string)($u['id'] ?? '');
@@ -2512,7 +2543,7 @@ final class AdminRoutes
         $cur['shuffleEpoch'] = max(1, (int)($cur['shuffleEpoch'] ?? 1)) + 1;
         $cur['lastShuffledAt'] = $nowIso;
         $cur['updatedAt'] = $nowIso;
-        $settings['serverShuffle'] = $cur;
+        Helpers::setScopedAdminSection($settings, $scope, 'serverShuffle', $cur);
         Db::writeSettings($settings);
 
         $perAvg = $poolCount > 0 ? round($idx / $poolCount, 1) : 0;
@@ -2530,8 +2561,8 @@ final class AdminRoutes
     private static function adminReshuffleNow(): void
     {
         $settings = Db::readSettings();
-        $defaults = Db::defaultSettings()['serverShuffle'];
-        $cur = array_merge($defaults, is_array($settings['serverShuffle'] ?? null) ? $settings['serverShuffle'] : []);
+        $scope = Helpers::getCurrentAdminScope(null, $settings);
+        $cur = Helpers::getScopedAdminSection($settings, $scope, 'serverShuffle');
         $now = time();
         $intervalMin = max(5, min(43200, (int)($cur['intervalMinutes'] ?? 60)));
         $nextShuffleTs = $now + ($intervalMin * 60);
@@ -2541,7 +2572,7 @@ final class AdminRoutes
         $cur['shuffleAnchorTs'] = $now;
         $cur['lastShuffledAt'] = Db::isoNow();
         $cur['updatedAt'] = Db::isoNow();
-        $settings['serverShuffle'] = $cur;
+        Helpers::setScopedAdminSection($settings, $scope, 'serverShuffle', $cur);
         Db::writeSettings($settings);
 
         $cur['serverTime'] = $now;
